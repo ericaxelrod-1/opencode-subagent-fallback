@@ -187,12 +187,12 @@ export function classifyError(err) {
         headerRetryAfter(e?.responseHeaders) ??
         headerRetryAfter(e?.response?.headers) ??
         headerRetryAfter(err?.responseHeaders);
-    if (status === undefined) {
-        const m = /status(?:_code)?\s*[:=]\s*(\d{3})/i.exec(msg);
+    const fullText = errorText(err).toLowerCase();
+    if (status === undefined || status === 200) {
+        const m = /status(?:_code)?\s*[:=]\s*(\d{3})/i.exec(fullText);
         if (m)
             status = Number(m[1]);
     }
-    const fullText = errorText(err).toLowerCase();
     if (fullText.includes("consent_required") ||
         fullText.includes("needs your consent for these providers") ||
         fullText.includes("own_purpose_objected") ||
@@ -207,6 +207,7 @@ export function classifyError(err) {
     if (type === "provider.quota" || type === "quota" || status === 402)
         return { cls: "quota", retryAfterMs, detail: "quota" };
     if (type === "provider.not-found" ||
+        type === "provider.no-route" ||
         type === "not-found" ||
         status === 404 ||
         msg.includes("model not found") ||
@@ -218,11 +219,15 @@ export function classifyError(err) {
     if (type === "context_overflow" ||
         type === "context" ||
         status === 413 ||
-        msg.includes("context length") ||
-        msg.includes("maximum context") ||
-        msg.includes("context_length_exceeded") ||
-        msg.includes("too many tokens") ||
-        msg.includes("request too large")) {
+        fullText.includes("context length") ||
+        fullText.includes("maximum context") ||
+        fullText.includes("context_length_exceeded") ||
+        fullText.includes("too many tokens") ||
+        fullText.includes("request too large") ||
+        fullText.includes("input too long") ||
+        fullText.includes("err_conversation_limit") ||
+        fullText.includes("prompt is too long") ||
+        fullText.includes("token limit")) {
         return { cls: "context_too_large", retryAfterMs, detail: "context too large" };
     }
     if (name === "MessageOutputLengthError" ||
@@ -234,6 +239,8 @@ export function classifyError(err) {
         // benching (streak-bounded at the walk), but it still fails over.
         return { cls: "transient", retryAfterMs, detail: "truncated/empty completion" };
     }
+    if ((status !== undefined && status >= 500) || (type === "provider.internal" && status === undefined))
+        return { cls: "provider_level", retryAfterMs, detail: "5xx" };
     const is429 = type === "provider.rate-limit" ||
         type === "rate-limit" ||
         status === 429 ||
@@ -262,8 +269,6 @@ export function classifyError(err) {
             return { cls: "quota", retryAfterMs, detail: "quota" };
         return { cls: "transient", retryAfterMs, detail: "rate limited" };
     }
-    if ((status !== undefined && status >= 500) || (type === "provider.internal" && status === undefined))
-        return { cls: "provider_level", retryAfterMs, detail: "5xx" };
     if (msg.includes("503") ||
         msg.includes("502") ||
         msg.includes("unavailable") ||
@@ -546,6 +551,12 @@ export function loadState(dir) {
                     blockedUntilByModel.set(m, until);
             }
         }
+        if (raw.unavailableModels && typeof raw.unavailableModels === "object") {
+            for (const [m, until] of Object.entries(raw.unavailableModels)) {
+                if (typeof until === "number" && until > t)
+                    unavailableModels.set(m, until);
+            }
+        }
     }
     catch { }
 }
@@ -561,7 +572,12 @@ export function saveState() {
             if (until > t)
                 activeBlocks[m] = until;
         }
-        writeFileSync(file, JSON.stringify({ blockedUntil: activeBlocks, savedAt: t }, null, 2), "utf8");
+        const activeUnavailable = {};
+        for (const [m, until] of unavailableModels.entries()) {
+            if (until > t)
+                activeUnavailable[m] = until;
+        }
+        writeFileSync(file, JSON.stringify({ blockedUntil: activeBlocks, unavailableModels: activeUnavailable, savedAt: t }, null, 2), "utf8");
     }
     catch { }
 }
@@ -708,12 +724,15 @@ const MAX_SESSIONS = 256;
 let modelLimitsCache;
 let rawModelLimitsCache;
 let knownModelsCache;
+const unavailableModels = new Map();
+const UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000;
 const compactionModelOverrides = new Map();
 let latestCompactionModelOverride;
 export function __resetStateForTests() {
     sessions.clear();
     breakersByModel.clear();
     blockedUntilByModel.clear();
+    unavailableModels.clear();
     lastCompactAt.clear();
     modelLimitsCache = undefined;
     rawModelLimitsCache = undefined;
@@ -942,6 +961,12 @@ export function isModelAvailable(model) {
     const key = fmtModel(model);
     if (!key || key === "unknown" || key === "undefined")
         return false;
+    const unavailUntil = unavailableModels.get(key.toLowerCase());
+    if (unavailUntil !== undefined) {
+        if (unavailUntil > now())
+            return false;
+        unavailableModels.delete(key.toLowerCase());
+    }
     if (!knownModelsCache || knownModelsCache.size === 0)
         return true;
     if (knownModelsCache.has(key) || knownModelsCache.has(key.toLowerCase()))
@@ -958,16 +983,16 @@ export function markModelUnavailable(model) {
     const key = fmtModel(model);
     if (!key)
         return;
+    unavailableModels.set(key.toLowerCase(), now() + UNAVAILABLE_TTL_MS);
     if (knownModelsCache) {
         knownModelsCache.delete(key);
         knownModelsCache.delete(key.toLowerCase());
-        const slash = key.indexOf("/");
-        if (slash !== -1) {
-            const id = key.slice(slash + 1);
-            knownModelsCache.delete(id);
-            knownModelsCache.delete(id.toLowerCase());
+        if (!key.includes("/")) {
+            knownModelsCache.delete(key);
+            knownModelsCache.delete(key.toLowerCase());
         }
     }
+    saveState();
     logLine(`model marked unavailable: ${key}`);
 }
 export function isModelHealthyNow(model) {
@@ -1376,11 +1401,9 @@ export function createFallback(ctx, opts) {
                 // blocks all failover — observed live as "wall-clock budget exhausted"
                 // on the very first retry of every new turn.
                 const attempt = typeof e?.attempt === "number" ? e.attempt : undefined;
-                if (attempt !== undefined && (st.lastAttempt === -1 || attempt <= st.lastAttempt)) {
-                    if (st.lastAttempt !== -1) {
-                        log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${st.lastAttempt}) — resetting per-turn state`);
-                        resetTurnState(st, ctx, st.agent);
-                    }
+                if (attempt !== undefined && st.lastAttempt !== -1 && (attempt < st.lastAttempt || (attempt === 0 && st.lastAttempt === 0))) {
+                    log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${st.lastAttempt}) — resetting per-turn state`);
+                    resetTurnState(st, ctx, st.agent);
                 }
                 if (attempt !== undefined)
                     st.lastAttempt = attempt;
@@ -1518,10 +1541,11 @@ export function createFallback(ctx, opts) {
                         next = earliestCandidate;
                         cooldownWaitMs = waitMs;
                         if (next === failedKey) {
+                            st.hops += 1;
                             e.decision = { retry: true, delay: waitMs };
                             deferLiveness(e.sessionID, waitMs);
                             scheduleRolloverIfSpent();
-                            log(`retry ${e.sessionID}: all retryable candidates cooling down — waiting ${waitMs}ms on ${next}`);
+                            log(`retry ${e.sessionID}: all retryable candidates cooling down — waiting ${waitMs}ms on ${next} (hop ${st.hops}/${maxIters})`);
                             return;
                         }
                         log(`retry ${e.sessionID}: all retryable candidates cooling down — switching to earliest-cooling ${next} (wait ${waitMs}ms)`);
@@ -1804,6 +1828,71 @@ export function createFallback(ctx, opts) {
             log(`context hook failed: ${String(err)}`);
         }
     };
+    const failoverOnTerminalError = async (sid, errObj, msgs) => {
+        if (!sid || !errObj)
+            return false;
+        const c = classifyError(errObj);
+        if (c.cls !== "model_not_found")
+            return false;
+        const msgStr = String(errObj?.message ?? errObj?.data?.message ?? "");
+        const mMatch = /model\s+unavailable:\s*([^\s"'`]+)/i.exec(msgStr);
+        const st0 = sessions.get(sid);
+        const lastAsst = msgs ? lastAssistantInTurn(msgs) : undefined;
+        const rawFailed = mMatch?.[1] ?? errObj?.model ?? st0?.seat ?? (lastAsst ? fmtModel(lastAsst?.model ?? lastAsst) : undefined);
+        const failedKey = rawFailed ? fmtModel(rawFailed) : "";
+        if (!failedKey || failedKey === "unknown" || failedKey === "undefined")
+            return false;
+        markModelUnavailable(failedKey);
+        return enqueue(sid, async () => {
+            const st = sessions.get(sid) ?? stateFor(ctx, sid, failedKey, undefined, fbOpts, sid);
+            const budget = st.opts?.budgets ?? fbOpts.budgets;
+            const maxIters = budget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
+            const budgetMs = budget?.fallbackBudgetMs ?? st.opts?.budgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs;
+            if (st.hops === 0 && now() >= st.deadline)
+                st.deadline = now() + budgetMs;
+            if (now() >= st.deadline || st.hops >= maxIters)
+                return false;
+            st.tried.add(failedKey);
+            st.permFailed = st.permFailed ?? new Set();
+            st.permFailed.add(failedKey);
+            let target = nextCandidate(st);
+            while (target && !isModelAvailable(target)) {
+                st.tried.add(target);
+                target = nextCandidate(st);
+            }
+            if (!target)
+                return false;
+            try {
+                await ctx?.session?.switchModel?.({ sessionID: sid, model: toModelRef(target) });
+            }
+            catch {
+                markModelUnavailable(target);
+                return false;
+            }
+            st.lastSwitchedFrom = failedKey;
+            st.switched = true;
+            st.seat = target;
+            st.hops += 1;
+            st.lastAttempt = -1;
+            log(`terminal ${sid}: switched ${failedKey} -> ${target} (${c.cls}, hop ${st.hops}/${maxIters})`);
+            recoveringSessions.add(sid);
+            try {
+                await ctx?.session?.prompt?.({
+                    sessionID: sid,
+                    text: st.prompt?.text ?? CONTINUE_PROMPT,
+                    files: st.prompt?.files,
+                    agents: st.prompt?.agents,
+                    skills: st.prompt?.skills,
+                    delivery: st.prompt?.delivery,
+                    resume: st.prompt?.resume ?? true,
+                });
+            }
+            finally {
+                recoveringSessions.delete(sid);
+            }
+            return true;
+        });
+    };
     // ── idle hook: restore policy (sticky by default, opt-in restore) ──────────
     const onIdle = async (e) => {
         try {
@@ -1811,15 +1900,18 @@ export function createFallback(ctx, opts) {
             if (sid)
                 unregisterLiveness(sid);
             const st = sid ? sessions.get(sid) : undefined;
+            const msgs = sid ? await readFlatMessages(ctx, sid) : [];
+            const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
+            const idleErr = e?.error ?? (lastMsg?.type === "idle" && lastMsg?.outcome === "failed" ? lastMsg?.error : undefined);
+            if (sid && idleErr && await failoverOnTerminalError(sid, idleErr, msgs)) {
+                return;
+            }
             if (st) {
                 st.hops = 0;
                 st.lastAttempt = -1;
             }
             if (!st || !st.switched)
                 return;
-            if (fbOpts.restoreOnSuccess !== true)
-                return; // sticky by default (O1)
-            const msgs = await readFlatMessages(ctx, sid);
             const check = checkCompletion(msgs);
             // Success is only knowable once the turn finished — record it so the
             // breaker's consecutive-failure streak resets on real recoveries.
@@ -1828,6 +1920,8 @@ export function createFallback(ctx, opts) {
                 if (b)
                     b.recordSuccess();
             }
+            if (fbOpts.restoreOnSuccess !== true)
+                return; // sticky by default (O1)
             if (!check.ok)
                 return;
             const current = lastAssistantInTurn(msgs);
@@ -2348,6 +2442,14 @@ async function handleEvent(ctx, ev, opts) {
         type === "session.execution.interrupted") {
         if (sid)
             unregisterLiveness(sid);
+        const evErr = ev?.properties?.error ?? ev?.data?.error ?? ev?.error;
+        if (evErr && classifyError(evErr).cls === "model_not_found") {
+            const msgStr = String(evErr?.message ?? "");
+            const mMatch = /model\s+unavailable:\s*([^\s"'`]+)/i.exec(msgStr);
+            const dead = mMatch?.[1] ?? evErr?.model;
+            if (dead)
+                markModelUnavailable(dead);
+        }
         return;
     }
     if (isLivenessEventType(type)) {
@@ -2413,7 +2515,7 @@ function hasActiveToolPart(msgs) {
 }
 function isTerminalIdleMessage(msgs) {
     const last = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
-    return last?.type === "idle" && (last?.outcome === "succeeded" || last?.outcome === "failed");
+    return last?.type === "idle" && (last?.outcome === "succeeded" || last?.outcome === "failed" || last?.outcome === "interrupted");
 }
 async function recover(ctx, sid) {
     try {
@@ -2504,6 +2606,22 @@ async function runSweep(ctx, opts) {
                 l.lastPartAt = t;
                 continue;
             }
+        }
+        // Never call session.interrupt() on a background child/subagent session:
+        // OpenCode V2 treats session.interrupt() as an external cancellation and
+        // emits <background-result state="cancelled"> to the parent immediately.
+        let isChildSession = false;
+        try {
+            const sInfo = await ctx?.session?.get?.({ path: { id: sid } });
+            const sData = sInfo?.data ?? sInfo;
+            if (typeof sData?.parentID === "string" && sData.parentID.length > 0)
+                isChildSession = true;
+        }
+        catch { /* best effort */ }
+        if (isChildSession) {
+            l.startedAt = t;
+            l.lastPartAt = t;
+            continue;
         }
         // Recovery: interrupt, then verify via context before re-prompting.
         // (Single recovery path — l.onStall IS the recovery; do not call recover

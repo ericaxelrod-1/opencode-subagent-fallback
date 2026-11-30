@@ -63,6 +63,8 @@ async function main(): Promise<void> {
   t("429 UnoRouter transient", { statusCode: 429, message: "The free tier allows 1 request(s) every 1 min. You have used 1 request(s), and nothing is used up, retry in 31s" }, "transient")
   t("UnoRouter all providers busy -> transient", { message: 'All providers for model "glm-5.3:free" are busy right now (they hit their rate limit). This is not a spelling error. Please try again in a little while, or switch to another model. (request id: 202611132320494453920678268d9d61vj3HSdF)' }, "transient")
   t("500", { statusCode: 500 }, "provider_level")
+  t("503 with busy text -> provider_level", { statusCode: 503, message: "Every provider for this model is busy right now." }, "provider_level")
+  t("SSE status 200 + ERR_CONVERSATION_LIMIT -> context_too_large", { status: 200, message: "status_code=400, ***.ai input too long (ERR_CONVERSATION_LIMIT)" }, "context_too_large")
   t("watchdog abort", { name: "WatchdogAbort" } as any, "transient")
   t("unexpected 418", { statusCode: 418 }, "fatal")
   t("ModelUnavailableError -> model_not_found", { name: "ModelUnavailableError", message: "Model unavailable: openrouter/xingchen-agi/xing4.0-29b-a4b:free" }, "model_not_found")
@@ -1329,6 +1331,44 @@ async function main(): Promise<void> {
       },
     })
     check("403 own_purpose_objected classified as model_not_found (model-scoped)", cObj.cls === "model_not_found", JSON.stringify(cObj))
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nprovider.no-route terminal failover & blacklist:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["openrouter/dead-model:free", "u/healthy-next"])
+    const switchesNoRoute: any[] = []
+    const promptsNoRoute: any[] = []
+    const ctxNoRoute: any = {
+      ...mockCtx(switchesNoRoute),
+      session: {
+        ...mockCtx(switchesNoRoute).session,
+        context: async () => ({
+          data: [
+            { type: "user", text: "run task" },
+            { type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+          ],
+        }),
+        prompt: async (p: any) => { promptsNoRoute.push(p) },
+      },
+    }
+    const fbNoRoute = createFallback(ctxNoRoute, {
+      defaultFallback: ["openrouter/dead-model:free", "u/healthy-next"],
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+    } as any)
+    await fbNoRoute.onPrompt({ sessionID: "ses_noroute", agent: "developer", prompt: { text: "run task" } })
+    await fbNoRoute.onIdle({ sessionID: "ses_noroute" })
+    check(
+      "provider.no-route blacklists dead model and switches + resumes on u/healthy-next",
+      !isModelAvailable("openrouter/dead-model:free") &&
+        switchesNoRoute.length === 1 &&
+        switchesNoRoute[0]?.model?.providerID === "u" &&
+        switchesNoRoute[0]?.model?.id === "healthy-next" &&
+        promptsNoRoute.length === 1,
+      JSON.stringify({ avail: isModelAvailable("openrouter/dead-model:free"), switches: switchesNoRoute, prompts: promptsNoRoute }),
+    )
     __setKnownModelsForTests(undefined)
   }
 
