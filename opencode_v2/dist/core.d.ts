@@ -278,7 +278,7 @@ export declare function assistantText(msgs: any[]): string;
 export declare function isToolRefusal(text: string): boolean;
 export declare function checkCompletion(msgs: any[]): CompletionCheck;
 export declare function setGlobalConsoleLogging(enabled: boolean): void;
-declare function runSweep(ctx: any, opts: FallbackOptions): Promise<void>;
+declare function runSweep(ctx: any, opts: FallbackOptions, onTerminal?: (e?: any) => Promise<void>): Promise<void>;
 declare function redact(s: string): string;
 export declare const __redactForTests: typeof redact;
 export declare const __runSweepForTests: typeof runSweep;

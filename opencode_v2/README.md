@@ -154,3 +154,13 @@ npm run build      # Compile TypeScript → dist/
 npm run typecheck  # Type-check without emitting
 npm test           # Build and run dist/selftest.js
 ```
+
+---
+
+## Terminal `ModelUnavailableError` / Event Stream & Rollover Resilience
+
+- **`onIdle` turn-bounded error scan & idempotency:** Scans backward from the latest message until `type === "user"` (or a completed non-error assistant message) for `model_not_found` errors (`provider.no-route`), and deduplicates via `handledTerminalMsgIds` + `st.permFailed` / `st.seat` checks so multiple signals only trigger failover once.
+- **`consumeEvents` SDK V2 stream unwrap & `handleEvent` terminal routing:** Unwraps `Promise<{ stream }>` from `ctx.event.subscribe()`, handles `session.error` and `session.status` (`status.type === "idle"`), and routes terminal failures through `onIdle` → `failoverOnTerminalError`.
+- **`runSweep` fast terminal-idle detection:** Checks `isTerminalIdleMessage(msgs)` / `checkCompletion(msgs).ok` on every 5s sweep tick before waiting for `firstTokenMs`, cutting `ModelUnavailableError` recovery from 120s to ≤ 5s when OpenCode skips idle hooks/events.
+- **`initCatalog` live-catalog filter:** Only falls back to indexing `fallback.json` targets into `knownModelsCache` when `ctx.model.list()` and `opencode.json` produce an empty catalog.
+- **Pinned-model rollover:** When OpenCode's in-flight retry loop ignores `switchModel()` and retries `st.lastSwitchedFrom`, `onRetry` sets `decision = { retry: false }` and schedules a 50ms rollover `ctx.session.prompt()` onto `st.seat`.

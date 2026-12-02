@@ -26,3 +26,12 @@
   1. Extract embedded `status_code=NNN` from `fullText` when HTTP `status` is `undefined` or `200`.
   2. Match `"input too long"`, `"err_conversation_limit"`, `"prompt is too long"`, and `"token limit"` over `fullText` as `context_too_large`.
   3. Evaluate `status >= 500` ahead of `is429` so `503` classifies as `provider_level` rather than `transient`.
+
+## ADR-005: Terminal `provider.no-route` Recovery, Event Stream Unwrap & Pinned-Model Rollover
+- **Context:** When `onRetry` switched to a model that failed in `SessionRunner.drain` with `ModelUnavailableError` (`provider.no-route`), OpenCode skipped `experimental.idle` and emitted trailing `compaction` / `idle (outcome: "succeeded")` messages or dropped events. Additionally, `ctx.event.subscribe()` in OpenCode V2 returns `Promise<{ stream }>` rather than a synchronous `AsyncIterable`, `runSweep` blocked for `firstTokenMs` (120s) before checking `isTerminalIdleMessage()`, `initCatalog` masked unlisted `fallback.json` models as available, and the `lastSwitchedFrom` abort guard stopped retries without prompting the newly switched seat.
+- **Decision:**
+  1. `onIdle` scans backward within the current turn (stopping at `user` or a completed non-error `assistant` message) for `model_not_found`, deduplicated by `handledTerminalMsgIds` and `st.permFailed` / `st.seat`.
+  2. `consumeEvents` awaits `ctx.event.subscribe()` and unwraps `.stream`; `handleEvent` handles `session.error` and `session.status` (`idle`) and invokes `onIdle`.
+  3. `runSweep` inspects `isTerminalIdleMessage(msgs)` before checking `silence < limit` (while still honoring `pausedUntil`).
+  4. `initCatalog` only indexes `fallback.json` models when `knownModelsCache` from `ctx.model.list()` / `opencode.json` is empty.
+  5. The `lastSwitchedFrom` abort guard schedules a 50ms `ctx.session.prompt()` rollover onto `st.seat` after breaking the pinned old model's retry loop.

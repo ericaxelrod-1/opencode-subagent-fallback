@@ -890,6 +890,7 @@ let knownModelsCache: Set<string> | undefined
 const unavailableModels = new Map<string, number>()
 const UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000
 const compactionModelOverrides = new Map<string, string>()
+const handledTerminalMsgIds = new Set<string>()
 let latestCompactionModelOverride: string | undefined
 
 export function __resetStateForTests(): void {
@@ -902,6 +903,7 @@ export function __resetStateForTests(): void {
   rawModelLimitsCache = undefined
   knownModelsCache = undefined
   compactionModelOverrides.clear()
+  handledTerminalMsgIds.clear()
   latestCompactionModelOverride = undefined
   const dir = currentConfigDir || (process.env.OPENCODE_CONFIG_DIR ?? "")
   if (dir) {
@@ -1067,46 +1069,50 @@ export async function initCatalog(ctx: any): Promise<void> {
       logLine(`catalog: indexing opencode.json models failed: ${String(err)}`)
     }
 
-    // Also index all declared fallback targets in fallback.json
-    try {
-      const fbFile = loadFallbackFile(ctx)
-      const fbModels: string[] = []
-      if (fbFile?.defaultLargeContextModel) fbModels.push(fbFile.defaultLargeContextModel)
-      if (fbFile?.defaultFallback) {
-        for (const e of fbFile.defaultFallback) fbModels.push(typeof e === "string" ? e : e.model)
-      }
-      if (fbFile?.defaultLargeContextFallback) {
-        for (const e of fbFile.defaultLargeContextFallback) fbModels.push(typeof e === "string" ? e : e.model)
-      }
-      if (fbFile?.agents) {
-        for (const ag of Object.values(fbFile.agents)) {
-          if (ag?.largeContextModel) fbModels.push(ag.largeContextModel)
-          if (ag?.fallback) {
-            for (const e of ag.fallback) fbModels.push(typeof e === "string" ? e : e.model)
-          }
-          if (ag?.largeContextFallback) {
-            for (const e of ag.largeContextFallback) fbModels.push(typeof e === "string" ? e : e.model)
+    // Only fall back to indexing fallback.json targets when ctx.model.list() /
+    // opencode.json produced an empty catalog; otherwise dead models listed in
+    // fallback.json would be treated as available at startup.
+    if (!knownModelsCache || knownModelsCache.size === 0) {
+      try {
+        const fbFile = loadFallbackFile(ctx)
+        const fbModels: string[] = []
+        if (fbFile?.defaultLargeContextModel) fbModels.push(fbFile.defaultLargeContextModel)
+        if (fbFile?.defaultFallback) {
+          for (const e of fbFile.defaultFallback) fbModels.push(typeof e === "string" ? e : e.model)
+        }
+        if (fbFile?.defaultLargeContextFallback) {
+          for (const e of fbFile.defaultLargeContextFallback) fbModels.push(typeof e === "string" ? e : e.model)
+        }
+        if (fbFile?.agents) {
+          for (const ag of Object.values(fbFile.agents)) {
+            if (ag?.largeContextModel) fbModels.push(ag.largeContextModel)
+            if (ag?.fallback) {
+              for (const e of ag.fallback) fbModels.push(typeof e === "string" ? e : e.model)
+            }
+            if (ag?.largeContextFallback) {
+              for (const e of ag.largeContextFallback) fbModels.push(typeof e === "string" ? e : e.model)
+            }
           }
         }
-      }
-      if (fbModels.length > 0) {
-        const mCache = knownModelsCache ?? new Set<string>()
-        for (const m of fbModels) {
-          if (!m || typeof m !== "string") continue
-          const full = fmtModel(m)
-          mCache.add(full)
-          mCache.add(full.toLowerCase())
-          const slash = full.indexOf("/")
-          if (slash !== -1) {
-            const id = full.slice(slash + 1)
-            mCache.add(id)
-            mCache.add(id.toLowerCase())
+        if (fbModels.length > 0) {
+          const mCache = new Set<string>()
+          for (const m of fbModels) {
+            if (!m || typeof m !== "string") continue
+            const full = fmtModel(m)
+            mCache.add(full)
+            mCache.add(full.toLowerCase())
+            const slash = full.indexOf("/")
+            if (slash !== -1) {
+              const id = full.slice(slash + 1)
+              mCache.add(id)
+              mCache.add(id.toLowerCase())
+            }
           }
+          knownModelsCache = mCache
         }
-        knownModelsCache = mCache
+      } catch (err: any) {
+        logLine(`catalog: indexing fallback.json models failed: ${String(err)}`)
       }
-    } catch (err: any) {
-      logLine(`catalog: indexing fallback.json models failed: ${String(err)}`)
     }
   } catch (err: any) {
     logLine(`catalog initialization failed: ${String(err)}`)
@@ -1580,6 +1586,41 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       if (!isCompaction && st.switched && st.seat && failedKey !== st.seat && failedKey === st.lastSwitchedFrom) {
         log(`retry ${e.sessionID}: received retry for previously switched model ${failedKey} while seat is ${st.seat} — aborting retry for old model`)
         e.decision = { retry: false }
+        st.lastSwitchedFrom = undefined
+        if (typeof ctx?.session?.prompt === "function" && now() < st.deadline && st.hops <= maxIters) {
+          const sid = e.sessionID
+          const targetSeat = st.seat
+          st.lastAttempt = -1
+          deferLiveness(sid, 550)
+          log(`retry ${sid}: rolling over to switched seat ${targetSeat} in 50ms`)
+          const timer = setTimeout(() => {
+            rolloverTimers.delete(timer)
+            void (async () => {
+              const parentSt = sessions.get(sid)
+              if (!parentSt || parentSt.seat !== targetSeat) return
+              recoveringSessions.add(sid)
+              try {
+                await Promise.resolve(
+                  ctx.session.prompt({
+                    sessionID: sid,
+                    text: parentSt.prompt?.text ?? CONTINUE_PROMPT,
+                    files: parentSt.prompt?.files,
+                    agents: parentSt.prompt?.agents,
+                    skills: parentSt.prompt?.skills,
+                    delivery: parentSt.prompt?.delivery,
+                    resume: parentSt.prompt?.resume ?? true,
+                  }),
+                )
+              } catch {
+                // ignore prompt resume errors
+              } finally {
+                recoveringSessions.delete(sid)
+              }
+            })()
+          }, 50)
+          rolloverTimers.add(timer)
+          timer.unref?.()
+        }
         return
       }
 
@@ -2012,6 +2053,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     markModelUnavailable(failedKey)
     return enqueue(sid, async () => {
       const st = sessions.get(sid) ?? stateFor(ctx, sid, failedKey, undefined, fbOpts, sid)
+      if (st.permFailed?.has(failedKey) && st.seat !== failedKey) return false
       const budget = st.opts?.budgets ?? fbOpts.budgets
       const maxIters = budget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations
       const budgetMs = budget?.fallbackBudgetMs ?? st.opts?.budgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs
@@ -2063,9 +2105,26 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       if (sid) unregisterLiveness(sid)
       const st = sid ? sessions.get(sid) : undefined
       const msgs = sid ? await readFlatMessages(ctx, sid) : []
-      const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined
-      const idleErr = e?.error ?? (lastMsg?.type === "idle" && lastMsg?.outcome === "failed" ? lastMsg?.error : undefined)
+      let idleErr = e?.error
+      let idleErrMsgId: string | undefined
+      if (!idleErr && msgs.length > 0) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]
+          if (m?.type === "user") break
+          if (m?.type === "assistant" && !m?.error && m?.time?.completed != null) break
+          if (m?.error && classifyError(m.error).cls === "model_not_found") {
+            if (typeof m?.id === "string" && handledTerminalMsgIds.has(m.id)) break
+            idleErr = m.error
+            idleErrMsgId = typeof m?.id === "string" ? m.id : undefined
+            break
+          }
+        }
+      }
       if (sid && idleErr && await failoverOnTerminalError(sid, idleErr, msgs)) {
+        if (idleErrMsgId) {
+          if (handledTerminalMsgIds.size >= 500) handledTerminalMsgIds.clear()
+          handledTerminalMsgIds.add(idleErrMsgId)
+        }
         return
       }
       if (st) {
@@ -2331,7 +2390,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
   const startWatchdog = (): void => {
     if (watchdogTimer) return
     if (!fbOpts.watchdog?.enabled) return // watchdog disabled via fallback.json
-    watchdogTimer = setInterval(() => { void runSweep(ctx, fbOpts) }, fbOpts.watchdog?.sweepIntervalMs ?? 5000)
+    watchdogTimer = setInterval(() => { void runSweep(ctx, fbOpts, onIdle) }, fbOpts.watchdog?.sweepIntervalMs ?? 5000)
     watchdogTimers.add(watchdogTimer)
     watchdogTimer.unref?.()
   }
@@ -2352,15 +2411,19 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     onHttpResponse,
     consumeEvents: async (ctxIn: any, signal?: AbortSignal): Promise<void> => {
       const ctx2 = ctxIn ?? ctx
-      const source: any = ctx2?.event?.subscribe?.()
-      if (!source) return
-      const ag = source[Symbol.asyncIterator]?.()
-      if (!ag) return
+      const raw: any = await Promise.resolve(ctx2?.event?.subscribe?.()).catch(() => undefined)
+      const source: any = raw?.stream ?? raw
+      const ag = source?.[Symbol.asyncIterator]?.()
+      if (!ag) {
+        log("event stream unavailable")
+        return
+      }
+      log("event stream subscribed")
       const abort = signal ?? new AbortController().signal
       try {
         for await (const ev of ag) {
           if (abort?.aborted) break
-          await handleEvent(ctx2, ev, fbOpts)
+          await handleEvent(ctx2, ev, fbOpts, onIdle)
         }
       } catch { /* subscription closed or aborted */ }
     },
@@ -2604,11 +2667,13 @@ function tokensFromEvent(ev: any): number | undefined {
   return total > 0 ? total : undefined
 }
 
-async function handleEvent(ctx: any, ev: any, opts: FallbackOptions): Promise<void> {
+async function handleEvent(ctx: any, ev: any, opts: FallbackOptions, onTerminal?: (e?: any) => Promise<void>): Promise<void> {
   const type = ev?.type
   const sid = eventSid(ev)
-  // Terminal turn state (V2: `session.status.idle`; legacy `session.idle` kept).
-  if (type === "session.idle" || type === "session.status.idle" ||
+  const isStatusIdle = type === "session.status" && ev?.properties?.status?.type === "idle"
+  // Terminal turn state (V2: `session.status.idle`, `session.status` idle, `session.error`; legacy `session.idle` kept).
+  if (type === "session.idle" || type === "session.status.idle" || isStatusIdle ||
+      type === "session.error" ||
       type === "session.execution.succeeded" || type === "session.execution.failed" ||
       type === "session.execution.interrupted") {
     if (sid) unregisterLiveness(sid)
@@ -2618,6 +2683,9 @@ async function handleEvent(ctx: any, ev: any, opts: FallbackOptions): Promise<vo
       const mMatch = /model\s+unavailable:\s*([^\s"'`]+)/i.exec(msgStr)
       const dead = mMatch?.[1] ?? evErr?.model
       if (dead) markModelUnavailable(dead)
+    }
+    if (sid && onTerminal) {
+      await onTerminal({ sessionID: sid, ...(evErr ? { error: evErr } : {}) })
     }
     return
   }
@@ -2754,28 +2822,32 @@ function logLine(msg: string, optsOrBool?: FallbackOptions | boolean): void {
   }
 }
 
-async function runSweep(ctx: any, opts: FallbackOptions): Promise<void> {
+async function runSweep(ctx: any, opts: FallbackOptions, onTerminal?: (e?: any) => Promise<void>): Promise<void> {
   const t = now()
   for (const [sid, l] of [...liveness]) {
     if (l.pausedUntil !== undefined && t < l.pausedUntil) continue
-    const seenFirstToken = l.firstTokenReceived
-    const silence = t - (seenFirstToken ? l.lastPartAt : l.startedAt)
-    const limit = seenFirstToken ? l.stallTimeoutMs : l.firstTokenMs
-    if (silence < limit) continue
-    // Inspect session messages before interrupting: if the turn already reached
-    // a terminal idle state (succeeded/failed) or is actively waiting on a
-    // running tool (e.g. a subagent), do not interrupt it.
+    // Inspect session messages before waiting for firstTokenMs/stallTimeoutMs:
+    // if the turn already reached a terminal idle state (e.g. ModelUnavailableError
+    // where OpenCode skips experimental.idle and SSE events), handle it on the
+    // very next sweep tick instead of stalling for 120s.
     const msgs = await readFlatMessages(ctx, sid)
     if (msgs.length > 0) {
       if (isTerminalIdleMessage(msgs) || checkCompletion(msgs).ok) {
         unregisterLiveness(sid)
+        if (isTerminalIdleMessage(msgs) && onTerminal) {
+          await onTerminal({ sessionID: sid })
+        }
         continue
       }
-      if (hasActiveToolPart(msgs)) {
-        l.startedAt = t
-        l.lastPartAt = t
-        continue
-      }
+    }
+    const seenFirstToken = l.firstTokenReceived
+    const silence = t - (seenFirstToken ? l.lastPartAt : l.startedAt)
+    const limit = seenFirstToken ? l.stallTimeoutMs : l.firstTokenMs
+    if (silence < limit) continue
+    if (msgs.length > 0 && hasActiveToolPart(msgs)) {
+      l.startedAt = t
+      l.lastPartAt = t
+      continue
     }
     // Never call session.interrupt() on a background child/subagent session:
     // OpenCode V2 treats session.interrupt() as an external cancellation and

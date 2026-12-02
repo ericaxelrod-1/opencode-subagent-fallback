@@ -739,10 +739,14 @@ async function main() {
         await fbGuard.onRetry(evG1);
         check("session switches from a/small to a/large", switchesGuard.length === 1 && switchesGuard[0]?.model?.id === "large");
         // Step 2: OpenCode erroneously fires retry for old model a/small within the same turn
+        let guardPrompts = 0;
+        fbGuard.ctx.session.prompt = async () => { guardPrompts += 1; };
         const evOldRetry = { sessionID: "ses_guard", agent: "developer", model: { providerID: "a", id: "small" }, error: { statusCode: 429 }, attempt: 1, decision: { retry: true } };
         await fbGuard.onRetry(evOldRetry);
         check("pinned model abort guard sets retry = false on old model", evOldRetry.decision.retry === false);
         check("no extra switch made for old model retry", switchesGuard.length === 1);
+        await new Promise((r) => setTimeout(r, 90));
+        check("pinned model abort guard rolls over to switched seat via prompt", guardPrompts === 1, `guardPrompts=${guardPrompts}`);
     }
     console.log("\ndynamic compaction curve & double-counting fix:");
     {
@@ -1195,7 +1199,9 @@ async function main() {
                 context: async () => ({
                     data: [
                         { type: "user", text: "run task" },
-                        { type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+                        { id: "msg_idle_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+                        { id: "msg_comp_fail_1", type: "compaction", status: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+                        { type: "idle", outcome: "succeeded" },
                     ],
                 }),
                 prompt: async (p) => { promptsNoRoute.push(p); },
@@ -1208,11 +1214,93 @@ async function main() {
         });
         await fbNoRoute.onPrompt({ sessionID: "ses_noroute", agent: "developer", prompt: { text: "run task" } });
         await fbNoRoute.onIdle({ sessionID: "ses_noroute" });
-        check("provider.no-route blacklists dead model and switches + resumes on u/healthy-next", !isModelAvailable("openrouter/dead-model:free") &&
+        await fbNoRoute.onIdle({ sessionID: "ses_noroute" });
+        check("provider.no-route blacklists dead model and switches + resumes once on u/healthy-next", !isModelAvailable("openrouter/dead-model:free") &&
             switchesNoRoute.length === 1 &&
             switchesNoRoute[0]?.model?.providerID === "u" &&
             switchesNoRoute[0]?.model?.id === "healthy-next" &&
             promptsNoRoute.length === 1, JSON.stringify({ avail: isModelAvailable("openrouter/dead-model:free"), switches: switchesNoRoute, prompts: promptsNoRoute }));
+        __setKnownModelsForTests(undefined);
+    }
+    console.log("\nconsumeEvents async { stream } + session.error / session.status(idle) failover:");
+    {
+        __resetStateForTests();
+        __setKnownModelsForTests(["openrouter/dead-stream:free", "u/healthy-stream"]);
+        const switchesEv = [];
+        const promptsEv = [];
+        const ctxEv = {
+            ...mockCtx(switchesEv),
+            session: {
+                ...mockCtx(switchesEv).session,
+                context: async () => ({
+                    data: [
+                        { type: "user", text: "stream task" },
+                        { id: "msg_ev_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-stream:free" } },
+                    ],
+                }),
+                prompt: async (p) => { promptsEv.push(p); },
+            },
+            event: {
+                subscribe: async () => ({
+                    stream: {
+                        async *[Symbol.asyncIterator]() {
+                            yield { type: "session.error", properties: { sessionID: "ses_ev_noroute", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-stream:free" } } };
+                            yield { type: "session.status", properties: { sessionID: "ses_ev_noroute", status: { type: "idle" } } };
+                        },
+                    },
+                }),
+            },
+        };
+        const fbEv = createFallback(ctxEv, {
+            defaultFallback: ["openrouter/dead-stream:free", "u/healthy-stream"],
+            budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+            providerDefaults: { ...STICKY_FAST },
+        });
+        await fbEv.onPrompt({ sessionID: "ses_ev_noroute", agent: "developer", prompt: { text: "stream task" } });
+        await fbEv.consumeEvents(ctxEv);
+        check("consumeEvents unwraps Promise<{ stream }> and triggers single terminal failover on session.error + session.status(idle)", !isModelAvailable("openrouter/dead-stream:free") &&
+            switchesEv.length === 1 &&
+            switchesEv[0]?.model?.providerID === "u" &&
+            switchesEv[0]?.model?.id === "healthy-stream" &&
+            promptsEv.length === 1, JSON.stringify({ avail: isModelAvailable("openrouter/dead-stream:free"), switches: switchesEv, prompts: promptsEv }));
+        __setKnownModelsForTests(undefined);
+    }
+    console.log("\nrunSweep fast terminal-idle failover + initCatalog live-catalog filter:");
+    {
+        __resetStateForTests();
+        const switchesFast = [];
+        const promptsFast = [];
+        const ctxFast = {
+            ...mockCtx(switchesFast),
+            model: {
+                list: async () => ({ data: [{ providerID: "u", id: "live-model" }] }),
+            },
+            session: {
+                ...mockCtx(switchesFast).session,
+                context: async () => ({
+                    data: [
+                        { type: "user", text: "run fast" },
+                        { id: "msg_fast_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-fast:free" } },
+                    ],
+                }),
+                prompt: async (p) => { promptsFast.push(p); },
+            },
+        };
+        const fbFast = createFallback(ctxFast, {
+            defaultFallback: ["openrouter/dead-fast:free", "u/live-model"],
+            budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+            providerDefaults: { ...STICKY_FAST },
+            watchdog: { enabled: true, firstTokenMs: 120000, stallTimeoutMs: 120000, sweepIntervalMs: 5000, debounceMs: 5000, compactionDebounceMs: 120000 },
+        });
+        await fbFast.initCatalog(ctxFast);
+        check("initCatalog does not mark unlisted fallback.json model available when model.list() is populated", isModelAvailable("u/live-model") && !isModelAvailable("openrouter/dead-fast:free"));
+        __setKnownModelsForTests(["openrouter/dead-fast:free", "u/live-model"]);
+        await fbFast.onPrompt({ sessionID: "ses_fast_sweep", agent: "developer", prompt: { text: "run fast" } });
+        await __runSweepForTests(ctxFast, fbFast.opts, (e) => fbFast.onIdle(e));
+        check("runSweep triggers terminal failover immediately before 120s firstTokenMs", !isModelAvailable("openrouter/dead-fast:free") &&
+            switchesFast.length === 1 &&
+            switchesFast[0]?.model?.id === "live-model" &&
+            promptsFast.length === 1, JSON.stringify({ avail: isModelAvailable("openrouter/dead-fast:free"), switches: switchesFast, prompts: promptsFast }));
         __setKnownModelsForTests(undefined);
     }
     console.log("\nselftest result:");
