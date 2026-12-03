@@ -1516,6 +1516,11 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         return
       }
       const existingSt = sessions.get(stateKey)
+      const attempt = typeof e?.attempt === "number" ? e.attempt : undefined
+      if (existingSt && attempt !== undefined && existingSt.lastAttempt !== -1 && (attempt < existingSt.lastAttempt || (attempt === 0 && existingSt.lastAttempt === 0))) {
+        log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${existingSt.lastAttempt}) — resetting per-turn state`)
+        resetTurnState(existingSt, ctx, existingSt.agent)
+      }
       const existingBudget = existingSt?.opts?.budgets ?? fbOpts.budgets
       const existingMaxIters = existingBudget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations
       const canRollover =
@@ -1577,7 +1582,6 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       // expired from a previous turn and the wall-clock budget immediately
       // blocks all failover — observed live as "wall-clock budget exhausted"
       // on the very first retry of every new turn.
-      const attempt = typeof e?.attempt === "number" ? e.attempt : undefined
       if (attempt !== undefined && st.lastAttempt !== -1 && (attempt < st.lastAttempt || (attempt === 0 && st.lastAttempt === 0))) {
         log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${st.lastAttempt}) — resetting per-turn state`)
         resetTurnState(st, ctx, st.agent)
@@ -1645,7 +1649,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         if (st.stickyUntil === 0) st.stickyUntil = now() + windowMs
       }
 
-      if (isTransientClass && now() < st.stickyUntil) {
+      if (isTransientClass && now() < st.stickyUntil && !spent) {
         const rateLimitedUntil = st.rateLimitMs?.[failedKey]
         const pcfg = st.opts?.providers?.[providerOf(failedKey)] ?? st.opts?.providerDefaults ?? DEFAULTS.providerDefaults
         const delay =
@@ -2130,6 +2134,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       }
       if (st) {
         st.hops = 0
+        st.stickyUntil = 0
         st.lastAttempt = -1
       }
       if (!st || !st.switched) return
@@ -2652,6 +2657,8 @@ function isLivenessEventType(type: string | undefined): boolean {
     "session.tool.",
     "session.step.",
     "session.retry.",
+    "session.message.",
+    "message.updated",
   ]
   return prefixes.some((p) => type.startsWith(p))
 }

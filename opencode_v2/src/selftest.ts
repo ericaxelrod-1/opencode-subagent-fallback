@@ -1499,19 +1499,20 @@ async function main(): Promise<void> {
       agents: { developer: { fallback: ["p/m2", "p/m3"] } },
     } as any)
     await fbProg.onPrompt({ sessionID: "ses_prog_reset", agent: "developer", prompt: { text: "keep going" } })
-    // Exhaust 1 hop + open sticky window
-    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 0, decision: { retry: false } })
-    // Simulate token progress event via consumeEvents
+    // Exhaust 1 hop (quota) and 1 more hop (maxIterations=2) -> hops=2, then open sticky window
+    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 402 }, attempt: 0, decision: { retry: false } })
+    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 1, decision: { retry: false } })
+    // Simulate token progress event via consumeEvents (session.message.updated)
     const acProg = new AbortController()
     await fbProg.consumeEvents(ctxProg, acProg.signal)
-    // Subsequent attempt=10 should still roll over cleanly (budget reset) and prompt once
-    const evSpent: any = { sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 10, decision: { retry: false } }
+    // Subsequent attempt=10 inside sticky window should switch away from m2 -> m3 AND roll over
+    const evSpent: any = { sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 10, decision: { retry: false } }
     await fbProg.onRetry(evSpent)
     await new Promise((r) => setTimeout(r, 80))
     check(
-      "token progress resets budget so attempt=10 rolls over instead of keeping default decision",
-      evSpent.decision.retry === false && promptsProg.length === 1,
-      JSON.stringify({ decision: evSpent.decision, prompts: promptsProg.length }),
+      "token progress resets budget & sticky rollover switches away from broken model",
+      evSpent.decision.retry === false && promptsProg.length === 1 && switchesProg.some((s) => s?.model?.id === "m3"),
+      JSON.stringify({ decision: evSpent.decision, prompts: promptsProg.length, switches: switchesProg }),
     )
   }
 
