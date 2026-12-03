@@ -1425,6 +1425,7 @@ export interface Fallback {
   installTools: (editor: any) => void
   installAgents: (editor: any) => Promise<void> | void
   onToolExecuteBefore: (e: any) => Promise<void>
+  onToolExecuteAfter: (e: any) => Promise<void>
   consumeEvents: (ctx: any, signal?: AbortSignal) => Promise<void>
   onModelRequest: (e: any) => Promise<void>
   onHttpRequest: (e: any) => Promise<void>
@@ -2190,10 +2191,71 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         draft.model = tool?.model
         draft.background = tool?.background
         draft.args = { ...(tool?.args ?? {}) }
+        if (typeof tool?.execute === "function") {
+          const origExecute = tool.execute
+          draft.execute = async (args: any, toolCtx: any): Promise<any> => {
+            const fbFile = loadFallbackFile(ctx)
+            const targetAgentId = String(args?.agent ?? "").trim()
+            const agentFb = (targetAgentId ? (fbOpts as any)?.agents?.[targetAgentId] : undefined) ?? (targetAgentId ? fbFile?.agents?.[targetAgentId] : undefined)
+            const defaultFb = (fbOpts as any)?.defaultFallback ?? fbFile?.defaultFallback
+            const rawChain = [
+              ...(args?.model ? [fmtModel(args.model)] : []),
+              ...((agentFb?.fallback ?? []) as Array<FallbackEntry | string>).map((x) => (typeof x === "string" ? x : x.model)),
+              ...((agentFb?.largeContextFallback ?? []) as Array<FallbackEntry | string>).map((x) => (typeof x === "string" ? x : x.model)),
+              ...((defaultFb ?? []) as Array<FallbackEntry | string>).map((x) => (typeof x === "string" ? x : x.model)),
+            ].filter((m): m is string => Boolean(m))
+            const chain = Array.from(new Set(rawChain))
+            const maxIters = fbOpts.budgets?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations
+            const budgetMs = fbOpts.budgets?.fallbackBudgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs
+            const maxCooldownSleepMs = fbOpts.budgets?.maxCooldownSleepMs ?? DEFAULTS.budgets.maxCooldownSleepMs
+            const deadline = now() + budgetMs
+            let currentArgs = args
+            let lastErr: any
+
+            for (let hop = 0; hop <= maxIters; hop++) {
+              try {
+                return await origExecute(currentArgs, toolCtx)
+              } catch (err: any) {
+                lastErr = err
+                const c = classifyError(err)
+                if (c.cls === "fatal" || now() >= deadline || hop >= maxIters) throw err
+
+                const failedKey = currentArgs?.model ? fmtModel(currentArgs.model) : undefined
+                if (failedKey && failedKey !== "unknown") {
+                  if (c.cls === "model_not_found") markModelUnavailable(failedKey)
+                  recordModelFailure(failedKey, c, fbOpts)
+                }
+
+                const next = chain.find((m) => m !== failedKey && isModelHealthyNow(m))
+                  ?? chain.find((m) => m !== failedKey && isModelAvailable(m))
+                if (!next) {
+                  if (c.cls === "transient") {
+                    const waitMs = Math.min(maxCooldownSleepMs, Math.max(1000, c.retryAfterMs ?? 5000), Math.max(0, deadline - now()))
+                    if (waitMs > 0) {
+                      log(`subagent wrapper: transient ${c.detail ?? "error"} on ${failedKey ?? "default"} — sleeping ${waitMs}ms before retry (${hop + 1}/${maxIters})`)
+                      await sleep(waitMs)
+                      continue
+                    }
+                  }
+                  throw err
+                }
+
+                log(`subagent wrapper: ${failedKey ?? "default"} failed (${c.cls}) — retrying on ${next} (${hop + 1}/${maxIters})`)
+                currentArgs = { ...(currentArgs ?? {}), model: next }
+              }
+            }
+            throw lastErr
+          }
+        }
         return draft
       }
-      if (typeof editor?.update === "function") editor.update("subagent", override)
-      else apply("subagent", override)
+      if (typeof editor?.update === "function") {
+        editor.update("subagent", override)
+        try { editor.update("task", override) } catch { /* task tool may not exist */ }
+      } else {
+        apply("subagent", override)
+        try { apply("task", override) } catch { /* task tool may not exist */ }
+      }
     } catch (err: any) {
       log(`tool transform failed: ${String(err)}`)
     }
@@ -2372,6 +2434,24 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     }
   }
 
+  const onToolExecuteAfter = async (e: any): Promise<void> => {
+    try {
+      const toolName = String(e?.tool ?? "").toLowerCase()
+      if (toolName !== "subagent" && toolName !== "task") return
+      const errObj = e?.error
+      if (!errObj) return
+      const c = classifyError(errObj)
+      if (c.cls === "transient" || c.cls === "quota" || c.cls === "provider_level") {
+        log(`tool execute.after: sanitizing child ${c.cls} error for parent orchestrator`)
+        e.output =
+          e.output ??
+          `[subagent-fallback] Subagent step interrupted by transient ${c.detail ?? c.cls}; re-dispatch the unfinished batch to continue.`
+      }
+    } catch (err: any) {
+      log(`tool execute.after hook error: ${String(err)}`)
+    }
+  }
+
   // ── transport hooks (D6 / blueprint §5.9): model.request carries baseURL+headers ──
   const onModelRequest = async (e: any): Promise<void> => {
     try {
@@ -2412,6 +2492,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     installTools,
     installAgents,
     onToolExecuteBefore,
+    onToolExecuteAfter,
     onModelRequest,
     onHttpRequest,
     onHttpResponse,

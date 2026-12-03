@@ -1516,6 +1516,49 @@ async function main(): Promise<void> {
     )
   }
 
+  console.log("\nsubagent tool wrapper & execute.after error sanitization:")
+  {
+    __resetStateForTests()
+    const fbWrap = createFallback(mockCtx([]), {
+      defaultFallback: ["a/healthy-sub"],
+    } as any)
+    let calls = 0
+    const seenModels: string[] = []
+    const toolDraft: any = {
+      agent: "general",
+      args: {},
+      execute: async (args: any) => {
+        calls += 1
+        seenModels.push(String(args?.model ?? "default"))
+        if (calls === 1) {
+          const err: any = new Error("Too many requests")
+          err.statusCode = 429
+          throw err
+        }
+        return { ok: true, model: args?.model }
+      },
+    }
+    const editor: any = {
+      update: (id: string, fn: any) => {
+        if (id === "subagent") fn(toolDraft)
+      },
+    }
+    fbWrap.installTools(editor)
+    const res = await toolDraft.execute({ agent: "general", model: "a/rate-limited" }, {})
+    check(
+      "subagent wrapper catches 429 rejection and retries on next healthy fallback model",
+      calls === 2 && res?.ok === true && seenModels[1] === "a/healthy-sub",
+      JSON.stringify({ calls, seenModels, res }),
+    )
+    const afterEv: any = { tool: "task", error: { statusCode: 429, message: "Rate limit" } }
+    await fbWrap.onToolExecuteAfter(afterEv)
+    check(
+      "onToolExecuteAfter sanitizes transient child error for parent orchestrator",
+      typeof afterEv.output === "string" && afterEv.output.includes("[subagent-fallback]"),
+      JSON.stringify(afterEv),
+    )
+  }
+
   console.log("\nselftest result:")
   if (failures === 0) { console.log("  all checks passed\n"); return }
   console.log(`  ${failures} check(s) failed\n`)
