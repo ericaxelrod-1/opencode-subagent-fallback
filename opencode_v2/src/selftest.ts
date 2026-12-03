@@ -1470,6 +1470,51 @@ async function main(): Promise<void> {
     __setKnownModelsForTests(undefined)
   }
 
+  console.log("\ntoken progress resets failure budget & rollover clears stickyUntil:")
+  {
+    const switchesProg: any[] = []
+    const promptsProg: any[] = []
+    const ctxProg: any = {
+      session: {
+        switchModel: async (opts: any) => { switchesProg.push(opts) },
+        prompt: async (opts: any) => { promptsProg.push(opts) },
+      },
+      event: {
+        subscribe: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: "session.message.updated",
+              properties: {
+                sessionID: "ses_prog_reset",
+                tokens: { input: 500, cache: { read: 0 } },
+              },
+            }
+          },
+        }),
+      },
+    }
+    const fbProg = createFallback(ctxProg, {
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 2, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST, stickyMs: 60000 },
+      agents: { developer: { fallback: ["p/m2", "p/m3"] } },
+    } as any)
+    await fbProg.onPrompt({ sessionID: "ses_prog_reset", agent: "developer", prompt: { text: "keep going" } })
+    // Exhaust 1 hop + open sticky window
+    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 0, decision: { retry: false } })
+    // Simulate token progress event via consumeEvents
+    const acProg = new AbortController()
+    await fbProg.consumeEvents(ctxProg, acProg.signal)
+    // Subsequent attempt=10 should still roll over cleanly (budget reset) and prompt once
+    const evSpent: any = { sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 10, decision: { retry: false } }
+    await fbProg.onRetry(evSpent)
+    await new Promise((r) => setTimeout(r, 80))
+    check(
+      "token progress resets budget so attempt=10 rolls over instead of keeping default decision",
+      evSpent.decision.retry === false && promptsProg.length === 1,
+      JSON.stringify({ decision: evSpent.decision, prompts: promptsProg.length }),
+    )
+  }
+
   console.log("\nselftest result:")
   if (failures === 0) { console.log("  all checks passed\n"); return }
   console.log(`  ${failures} check(s) failed\n`)

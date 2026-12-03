@@ -1539,6 +1539,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         const stCur = sessions.get(sid)
         if (!stCur) return
         stCur.lastAttempt = -1
+        stCur.stickyUntil = 0
         deferLiveness(sid, delay + 50)
         log(`retry ${sid}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — rolling over to fresh step in ${delay}ms`)
         const timer = setTimeout(() => {
@@ -2709,8 +2710,16 @@ async function handleEvent(ctx: any, ev: any, opts: FallbackOptions, onTerminal?
         l.firstTokenReceived = true
         const st = sessions.get(sid)
         if (st) {
+          const progressed = tok > 0 && st.tokens !== tok
           st.tokens = tok
           st.promptPending = false
+          if (progressed && (st.hops > 0 || st.stickyUntil > 0 || st.lastAttempt !== -1)) {
+            st.hops = 0
+            st.stickyUntil = 0
+            st.lastAttempt = -1
+            const bMs = st.opts?.budgets?.fallbackBudgetMs ?? st.opts?.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs
+            st.deadline = now() + bMs
+          }
         } else {
           const s = stateFor(ctx, sid)
           s.tokens = tok
