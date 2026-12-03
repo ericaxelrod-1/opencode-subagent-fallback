@@ -53,6 +53,9 @@ const SubagentFallbackOpenCodePlugin = {
 
     if (typeof ctx?.tool?.hook === "function") {
       register(await ctx.tool.hook("execute.before", (e: any) => fb.onToolExecuteBefore(e)))
+      try {
+        register(await ctx.tool.hook("execute.after", (e: any) => fb.onToolExecuteAfter(e)))
+      } catch { /* execute.after optional in some V2 builds */ }
     }
     if (typeof ctx?.tool?.transform === "function") {
       register(await ctx.tool.transform((editor: any) => fb.installTools(editor)))

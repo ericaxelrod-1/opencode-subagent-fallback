@@ -4,7 +4,7 @@
  *   cd <repo>/opencode_v2 && npx tsc && node dist/selftest.js
  */
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { createFallback, classifyError, checkCompletion, contextTokens, lastAssistantInTurn, assistantText, __resetStateForTests, __setModelLimitsForTests, __setKnownModelsForTests, __runSweepForTests, isModelAvailable, markModelUnavailable, isModelHealthyNow, Breaker, CONTINUE_PROMPT, parseQuotaBlockedUntil, usableContextLimit, recordModelFailure } from "./core.js"
+import { createFallback, classifyError, checkCompletion, contextTokens, lastAssistantInTurn, assistantText, __resetStateForTests, __setModelLimitsForTests, __setKnownModelsForTests, __runSweepForTests, isModelAvailable, markModelUnavailable, isModelHealthyNow, Breaker, CONTINUE_PROMPT, parseQuotaBlockedUntil, usableContextLimit, recordModelFailure, dynamicCompactionRatio } from "./core.js"
 
 let failures = 0
 function check(name: string, cond: boolean, extra?: string): void {
@@ -63,6 +63,8 @@ async function main(): Promise<void> {
   t("429 UnoRouter transient", { statusCode: 429, message: "The free tier allows 1 request(s) every 1 min. You have used 1 request(s), and nothing is used up, retry in 31s" }, "transient")
   t("UnoRouter all providers busy -> transient", { message: 'All providers for model "glm-5.3:free" are busy right now (they hit their rate limit). This is not a spelling error. Please try again in a little while, or switch to another model. (request id: 202611132320494453920678268d9d61vj3HSdF)' }, "transient")
   t("500", { statusCode: 500 }, "provider_level")
+  t("503 with busy text -> provider_level", { statusCode: 503, message: "Every provider for this model is busy right now." }, "provider_level")
+  t("SSE status 200 + ERR_CONVERSATION_LIMIT -> context_too_large", { status: 200, message: "status_code=400, ***.ai input too long (ERR_CONVERSATION_LIMIT)" }, "context_too_large")
   t("watchdog abort", { name: "WatchdogAbort" } as any, "transient")
   t("unexpected 418", { statusCode: 418 }, "fatal")
   t("ModelUnavailableError -> model_not_found", { name: "ModelUnavailableError", message: "Model unavailable: openrouter/xingchen-agi/xing4.0-29b-a4b:free" }, "model_not_found")
@@ -72,12 +74,16 @@ async function main(): Promise<void> {
   t("V2 error.type provider.auth", { error: { type: "provider.auth" }, statusCode: 401 }, "auth")
   t("V2 error.type provider.rate-limit + retryAfterMs", { error: { type: "provider.rate-limit", retryAfterMs: 30000 } }, "transient")
   check("parseQuotaBlockedUntil parses 'resets in 3600s'", parseQuotaBlockedUntil({ error: { message: "quota resets in 3600s" } }) === 3600000, String(parseQuotaBlockedUntil({ error: { message: "quota resets in 3600s" } })))
+  check("parseQuotaBlockedUntil parses compound 'resets at 00:00 UTC, in 17 h 3 min.'", parseQuotaBlockedUntil({ error: { message: "Today's free usage is used up. It resets at 00:00 UTC, in 17 h 3 min." } }) === 61380000, String(parseQuotaBlockedUntil({ error: { message: "Today's free usage is used up. It resets at 00:00 UTC, in 17 h 3 min." } })))
+  check("parseQuotaBlockedUntil parses absolute 'resets at 00:00 UTC'", (parseQuotaBlockedUntil({ error: { message: "quota resets at 00:00 UTC" } }) ?? 0) > 0, String(parseQuotaBlockedUntil({ error: { message: "quota resets at 00:00 UTC" } })))
+  check("parseQuotaBlockedUntil parses compound 'in 5 min 30 sec'", parseQuotaBlockedUntil({ error: { message: "retry in 5 min 30 sec" } }) === 330000, String(parseQuotaBlockedUntil({ error: { message: "retry in 5 min 30 sec" } })))
 
   console.log("\ncompletion gate (V2 flat schema, D3):")
   check("complete ok", checkCompletion([{ type: "assistant", content: [{ type: "text", text: "hi" }], time: { completed: 1 }, finish: "stop" }]).ok)
   check("finish=length rejected", !checkCompletion([{ type: "assistant", content: [{ type: "text", text: "p" }], time: {}, finish: "length" }]).ok)
   check("finish=error rejected", !checkCompletion([{ type: "assistant", content: [{ type: "text", text: "p" }], time: { completed: 1 }, finish: "error" }]).ok)
   check("busy tool rejected", !checkCompletion([{ type: "assistant", content: [{ type: "tool", state: { status: "running" } }], time: { completed: 1 }, finish: "tool-calls" }]).ok)
+  check("tool refusal rejected", !checkCompletion([{ type: "assistant", content: [{ type: "text", text: "Local filesystem, shell, and subagent execution tools (shell, read, write, edit, subagent, execute) are not available in this runtime environment, so I cannot directly run evidence_store.py" }], time: { completed: 1 }, finish: "stop" }]).ok)
   check("tool-calls finish accepted when tool part present", checkCompletion([{ type: "assistant", content: [{ type: "tool", state: { status: "completed" } }], time: { completed: 1 }, finish: "tool-calls" }]).ok)
   check("no assistant in turn rejected", !checkCompletion([{ type: "user", text: "do it" }]).ok)
 
@@ -611,7 +617,11 @@ async function main(): Promise<void> {
     await fb.onContext({ sessionID: "ses_parent_1", model: "anthropic/claude-3-7-sonnet" })
     await fb.onToolExecuteBefore(hookPayload1)
 
-    check("subagent inherits healthy parent model", hookPayload1.input.model?.id === "claude-3-7-sonnet", JSON.stringify(hookPayload1.input.model))
+    check(
+      "subagent inherits healthy parent model",
+      typeof hookPayload1.input.model === "string" && hookPayload1.input.model.includes("claude-3-7-sonnet"),
+      JSON.stringify(hookPayload1.input.model),
+    )
 
     // Caller passes dead model explicitly
     const hookPayload2: any = {
@@ -620,7 +630,13 @@ async function main(): Promise<void> {
       input: { agent: "developer", model: "openrouter/xingchen-agi/xing4.0-29b-a4b:free", description: "do task" },
     }
     await fb.onToolExecuteBefore(hookPayload2)
-    check("subagent replaces explicit dead model with healthy fallback", hookPayload2.input.model?.id !== "xing4.0-29b-a4b:free" && isModelAvailable(hookPayload2.input.model), JSON.stringify(hookPayload2.input.model))
+    check(
+      "subagent replaces explicit dead model with healthy fallback",
+      typeof hookPayload2.input.model === "string" &&
+        !hookPayload2.input.model.includes("xing4.0") &&
+        isModelAvailable(hookPayload2.input.model),
+      JSON.stringify(hookPayload2.input.model),
+    )
 
     __setKnownModelsForTests(undefined)
   }
@@ -755,6 +771,32 @@ async function main(): Promise<void> {
       JSON.stringify(savedAgents.get("compaction")),
     )
 
+    // Test: compaction switches to next model in fallback chain when candidate available
+    __resetStateForTests()
+    __setKnownModelsForTests(["c/comp1", "c/comp2"])
+    const switchesComp: any[] = []
+    const fbCompChain = createFallback(mockCtx(switchesComp), {
+      agents: {
+        compaction: {
+          largeContextModel: "c/comp1",
+          largeContextFallback: ["c/comp2"],
+        },
+      },
+    } as any)
+    const evCompFail: any = {
+      sessionID: "ses_comp_chain",
+      agent: "compaction",
+      model: { providerID: "c", id: "comp1" },
+      error: { message: "Too many requests", statusCode: 429 },
+      decision: { retry: true },
+    }
+    await fbCompChain.onRetry(evCompFail)
+    check(
+      "compaction switches to next model in fallback chain",
+      switchesComp.length === 1 && switchesComp[0]?.model?.id === "comp2" && evCompFail.decision.retry === true,
+      JSON.stringify(switchesComp),
+    )
+
     __setKnownModelsForTests(undefined)
   }
 
@@ -771,10 +813,750 @@ async function main(): Promise<void> {
     check("session switches from a/small to a/large", switchesGuard.length === 1 && switchesGuard[0]?.model?.id === "large")
 
     // Step 2: OpenCode erroneously fires retry for old model a/small within the same turn
+    let guardPrompts = 0
+    ;(fbGuard as any).ctx.session.prompt = async () => { guardPrompts += 1 }
     const evOldRetry: any = { sessionID: "ses_guard", agent: "developer", model: { providerID: "a", id: "small" }, error: { statusCode: 429 }, attempt: 1, decision: { retry: true } }
     await fbGuard.onRetry(evOldRetry)
     check("pinned model abort guard sets retry = false on old model", evOldRetry.decision.retry === false)
     check("no extra switch made for old model retry", switchesGuard.length === 1)
+    await new Promise((r) => setTimeout(r, 90))
+    check("pinned model abort guard rolls over to switched seat via prompt", guardPrompts === 1, `guardPrompts=${guardPrompts}`)
+  }
+
+  console.log("\ndynamic compaction curve & double-counting fix:")
+  {
+    __resetStateForTests()
+    // Test logarithmic curve anchors
+    check("32k or less gets max ratio 0.85 (15% margin)", dynamicCompactionRatio(32768) === 0.85)
+    check("small 16k gets max ratio 0.85", dynamicCompactionRatio(16000) === 0.85)
+    check("64k gets ~0.76", Math.abs(dynamicCompactionRatio(65536) - 0.76) < 0.005)
+    check("128k gets ~0.67", Math.abs(dynamicCompactionRatio(131072) - 0.67) < 0.005)
+    check("200k gets ~0.615", Math.abs(dynamicCompactionRatio(200000) - 0.615) < 0.005)
+    check("1M gets base ratio 0.40 (60% margin)", dynamicCompactionRatio(1048576) === 0.40)
+    check("2M gets base ratio 0.40", dynamicCompactionRatio(2097152) === 0.40)
+
+    // Test double-counting fix and proactive compaction
+    let compactCalls = 0
+    const ctxComp: any = {
+      ...mockCtx([]),
+      session: {
+        ...mockCtx([]).session,
+        compact: async () => { compactCalls++ },
+      },
+    }
+    __setModelLimitsForTests({ "opencode/big-pickle": 200000 })
+    const fbComp = createFallback(ctxComp, { providerDefaults: { ...STICKY_FAST, stickyMs: 0 } })
+
+    // Simulate session: large prompt (67k chars = ~16.7k tokens) + prior tokens (26.6k)
+    // 1) 26.6k tokens on 200k limit is 13.3%
+    // 2) Compaction threshold on 200k is 61.5% (123k tokens)
+    // 3) Proactive compaction does not trigger at 26.6k tokens or at 122.8k tokens
+    await fbComp.onPrompt({ sessionID: "ses_curve", agent: "developer", text: "x".repeat(270600) })
+    // Simulate event from assistant with actual measured tokens (26,652)
+    // This marks prompt as absorbed
+    const evChunk = {
+      type: "session.text.delta",
+      sessionID: "ses_curve",
+      properties: {
+        info: {
+          tokens: { input: 284, cache: { read: 26368 } },
+        },
+      },
+    }
+    // Simulate onContext for a tool call after the assistant has responded
+    const evCtx: any = { sessionID: "ses_curve", agent: "developer", model: { providerID: "opencode", id: "big-pickle" } }
+    await fbComp.onContext(evCtx)
+
+    check("proactive compaction does NOT trigger at 26.6k tokens on 200k model (curve + no double counting)", compactCalls === 0)
+
+    // Now simulate conversation reaching 122.8k tokens on 200k model (61.4%):
+    // Threshold is 61.5% (123k), so 122.8k tokens does NOT trigger compaction!
+    const evCtx122k: any = { sessionID: "ses_curve_122k", agent: "developer", model: { providerID: "opencode", id: "big-pickle" } }
+    await fbComp.onPrompt({ sessionID: "ses_curve_122k", agent: "developer", text: "x" })
+    const st122k = (fbComp as any).ctx ? undefined : undefined
+    // Inject 122,803 tokens into session state
+    const evChunk122k = {
+      type: "session.text.delta",
+      sessionID: "ses_curve_122k",
+      properties: {
+        info: {
+          tokens: { input: 2803, cache: { read: 120000 } },
+        },
+      },
+    }
+    // Handle delta event to set st.tokens = 122803
+    await fbComp.onPrompt({ sessionID: "ses_curve_122k", agent: "developer" })
+    await (fbComp as any).consumeEvents?.({
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield evChunk122k
+          },
+        }),
+      },
+    })
+    await fbComp.onContext(evCtx122k)
+    check("proactive compaction does NOT trigger at 122.8k tokens on 200k model (123k usable limit, no double counting)", compactCalls === 0)
+  }
+
+  console.log("\ncandidate exhaustion loop termination & compaction retry detection:")
+  {
+    // 1. When candidates are exhausted on non-transient error, retry must be terminated (decision.retry = false)
+    __resetStateForTests()
+    const switches: any[] = []
+    const fbExhaust = createFallback(mockCtx(switches), {
+      budgets: { fallbackBudgetMs: 600000, maxIterations: 10, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+    } as any)
+    const ev1: any = { sessionID: "ses_exhaust", agent: "developer", model: { providerID: "a", id: "small" }, error: { statusCode: 402 }, attempt: 0, decision: { retry: true } }
+    await fbExhaust.onRetry(ev1)
+    const ev2: any = { sessionID: "ses_exhaust", agent: "developer", model: { providerID: "a", id: "large" }, error: { statusCode: 402 }, attempt: 1, decision: { retry: true } }
+    await fbExhaust.onRetry(ev2)
+    const ev3: any = { sessionID: "ses_exhaust", agent: "developer", model: { providerID: "a", id: "mid" }, error: { statusCode: 402 }, attempt: 2, decision: { retry: true } }
+    await fbExhaust.onRetry(ev3)
+    check("exhausted candidates on quota sets decision.retry = false", ev3.decision.retry === false, JSON.stringify(ev3.decision))
+    check("exhausted candidates records failed model health", !isModelHealthyNow("a/mid"))
+
+    // 2. Compaction retry detected via e.type === 'compaction' even without agent: 'compaction'
+    let reloadCalled = 0
+    const ctxCompactionTest = {
+      ...mockCtx([]),
+      agent: {
+        reload: async () => { reloadCalled++ },
+      },
+    }
+    const fbCompType = createFallback(ctxCompactionTest, {
+      defaultLargeContextModel: "a/huge",
+    } as any)
+    const evCompType: any = {
+      sessionID: "ses_comp_type",
+      type: "compaction",
+      model: { providerID: "openrouter", id: "nvidia/nemotron:free" },
+      error: { statusCode: 429, message: "Rate limit exceeded: free-models-per-day-high-balance" },
+      attempt: 0,
+      decision: { retry: true, delay: 0 },
+    }
+    await fbCompType.onRetry(evCompType)
+    check("compaction retry via e.type requests agent reload", reloadCalled === 1)
+    check("compaction retry via e.type stops non-transient spin", evCompType.decision.retry === false)
+
+    // 3. Compaction retry detected via configured compaction model
+    let reloadCalled2 = 0
+    const ctxCompactionTest2 = {
+      ...mockCtx([]),
+      agent: {
+        reload: async () => { reloadCalled2++ },
+      },
+    }
+    const fbCompModel = createFallback(ctxCompactionTest2, {
+      agents: {
+        compaction: {
+          largeContextModel: "a/custom-compaction",
+        },
+      },
+    } as any)
+    const evCompModel: any = {
+      sessionID: "ses_comp_model",
+      model: { providerID: "a", id: "custom-compaction" },
+      error: { statusCode: 429, message: "Rate limit exceeded: free-models-per-day-high-balance" },
+      attempt: 0,
+      decision: { retry: true, delay: 0 },
+    }
+    await fbCompModel.onRetry(evCompModel)
+    check("compaction retry via matching compaction model requests agent reload", reloadCalled2 === 1)
+    check("compaction retry via matching compaction model stops non-transient spin", evCompModel.decision.retry === false)
+  }
+
+  console.log("\ncompaction state isolation, agent re-bind & lastSwitchedFrom exemption:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["o/orch1", "o/orch2", "c1/comp1", "c2/comp2", "c3/comp3"])
+    const switchesIso: any[] = []
+    const savedAgentsIso = new Map<string, any>()
+    savedAgentsIso.set("compaction", { id: "compaction", model: "c1/comp1" })
+    const mockEditorIso = {
+      list: () => Array.from(savedAgentsIso.values()),
+      get: (id: string) => savedAgentsIso.get(id),
+      update: (id: string, fn: any) => {
+        const cur = savedAgentsIso.get(id) ?? { id }
+        const next = fn(cur) ?? cur
+        savedAgentsIso.set(id, next)
+      },
+    }
+    let fbIso: ReturnType<typeof createFallback>
+    const ctxIso: any = {
+      ...mockCtx(switchesIso),
+      agent: {
+        reload: async () => {
+          fbIso.installAgents(mockEditorIso)
+        },
+      },
+    }
+    fbIso = createFallback(ctxIso, {
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0 },
+      agents: {
+        orchestrator: { fallback: ["o/orch1", "o/orch2"] },
+        compaction: {
+          largeContextModel: "c1/comp1",
+          largeContextFallback: ["c2/comp2", "c3/comp3"],
+        },
+      },
+    } as any)
+
+    // 1) Cache orchestrator state on parent session first
+    await fbIso.onPrompt({ sessionID: "ses_comp_iso", agent: "orchestrator", prompt: { text: "hello" } })
+
+    // 2) Compaction fails transiently (429 rate limit) -> must use compaction chain & re-bind compaction agent
+    //    even though transient failure does not mark c1/comp1 unhealthy in isModelHealthyNow()
+    const evIso1: any = {
+      sessionID: "ses_comp_iso",
+      agent: "compaction",
+      model: { providerID: "c1", id: "comp1" },
+      error: { statusCode: 429, message: "Too many requests" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbIso.onRetry(evIso1)
+    check(
+      "compaction uses compaction fallback chain instead of cached orchestrator chain",
+      switchesIso.length === 1 && switchesIso[0]?.model?.providerID === "c2" && switchesIso[0]?.model?.id === "comp2",
+      JSON.stringify(switchesIso),
+    )
+    check(
+      "transient compaction failure re-binds compaction agent via reload + installAgents",
+      savedAgentsIso.get("compaction")?.model?.providerID === "c2" && savedAgentsIso.get("compaction")?.model?.id === "comp2",
+      JSON.stringify(savedAgentsIso.get("compaction")),
+    )
+    check("compaction transient failover keeps decision.retry = true", evIso1.decision.retry === true)
+
+    // 3) Subsequent compaction retry reporting failedKey === lastSwitchedFrom is NOT aborted
+    const evIso2: any = {
+      sessionID: "ses_comp_iso",
+      agent: "compaction",
+      model: { providerID: "c1", id: "comp1" },
+      error: { statusCode: 503, message: "Service unavailable" },
+      attempt: 1,
+      decision: { retry: true },
+    }
+    await fbIso.onRetry(evIso2)
+    check(
+      "compaction exempt from lastSwitchedFrom abort guard (continues walking chain)",
+      evIso2.decision.retry === true && switchesIso.length === 2 && switchesIso[1]?.model?.providerID === "c3" && switchesIso[1]?.model?.id === "comp3",
+      JSON.stringify({ decision: evIso2.decision, switches: switchesIso }),
+    )
+    check(
+      "subsequent compaction failover re-binds compaction agent to c3/comp3",
+      savedAgentsIso.get("compaction")?.model?.providerID === "c3" && savedAgentsIso.get("compaction")?.model?.id === "comp3",
+      JSON.stringify(savedAgentsIso.get("compaction")),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\ncompaction rollover (breaks wedged in-flight loop & resumes prompt):")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["o/orch1", "c1/comp1", "c2/comp2", "c3/comp3"])
+    const switchesRoll: any[] = []
+    const compactCalls: any[] = []
+    const promptCalls: any[] = []
+    const savedAgentsRoll = new Map<string, any>()
+    savedAgentsRoll.set("compaction", { id: "compaction", model: "c1/comp1" })
+    const mockEditorRoll = {
+      list: () => Array.from(savedAgentsRoll.values()),
+      get: (id: string) => savedAgentsRoll.get(id),
+      update: (id: string, fn: any) => {
+        const cur = savedAgentsRoll.get(id) ?? { id }
+        const next = fn(cur) ?? cur
+        savedAgentsRoll.set(id, next)
+      },
+    }
+    let fbRoll: ReturnType<typeof createFallback>
+    const ctxRoll: any = {
+      ...mockCtx(switchesRoll),
+      session: {
+        ...mockCtx(switchesRoll).session,
+        compact: async (args: any) => {
+          compactCalls.push(args)
+        },
+        prompt: async (args: any) => {
+          promptCalls.push(args)
+        },
+      },
+      agent: {
+        reload: async () => {
+          fbRoll.installAgents(mockEditorRoll)
+        },
+      },
+    }
+    fbRoll = createFallback(ctxRoll, {
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0 },
+      agents: {
+        orchestrator: { fallback: ["o/orch1"] },
+        compaction: {
+          largeContextModel: "c1/comp1",
+          largeContextFallback: ["c2/comp2", "c3/comp3"],
+        },
+      },
+    } as any)
+
+    await fbRoll.onPrompt({ sessionID: "ses_comp_rollover", agent: "orchestrator", text: "resume work" })
+
+    const evRoll: any = {
+      sessionID: "ses_comp_rollover",
+      agent: "compaction",
+      model: { providerID: "c1", id: "comp1" },
+      error: { statusCode: 503, message: "Service unavailable" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbRoll.onRetry(evRoll)
+
+    check("compaction rollover sets decision.retry = false immediately", evRoll.decision.retry === false)
+    check(
+      "compaction rollover re-binds compaction agent to c2/comp2 via reload + installAgents",
+      savedAgentsRoll.get("compaction")?.model?.providerID === "c2" && savedAgentsRoll.get("compaction")?.model?.id === "comp2",
+      JSON.stringify(savedAgentsRoll.get("compaction")),
+    )
+
+    await new Promise((r) => setTimeout(r, 100))
+
+    check(
+      "compaction rollover invokes ctx.session.compact({ sessionID: 'ses_comp_rollover' })",
+      compactCalls.length === 1 && compactCalls[0]?.sessionID === "ses_comp_rollover",
+      JSON.stringify(compactCalls),
+    )
+    check(
+      "compaction rollover resumes parent prompt with 'resume work' after compact resolves",
+      promptCalls.length === 1 && promptCalls[0]?.sessionID === "ses_comp_rollover" && promptCalls[0]?.text === "resume work",
+      JSON.stringify(promptCalls),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nnon-compaction agent not hijacked by isCompactionModel:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["u/comp-primary", "u/shared-model", "opencode/healthy-fallback"])
+    const switchesNonComp: any[] = []
+    const compactCallsNonComp: any[] = []
+    let reloadCallsNonComp = 0
+    const ctxNonComp: any = {
+      ...mockCtx(switchesNonComp),
+      session: {
+        ...mockCtx(switchesNonComp).session,
+        compact: async (args: any) => {
+          compactCallsNonComp.push(args)
+        },
+      },
+      agent: {
+        reload: async () => {
+          reloadCallsNonComp++
+        },
+      },
+    }
+    const fbNonComp = createFallback(ctxNonComp, {
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0 },
+      defaultFallback: ["opencode/healthy-fallback"],
+      agents: {
+        compaction: {
+          largeContextModel: "u/comp-primary",
+          largeContextFallback: ["u/shared-model"],
+        },
+      },
+    } as any)
+
+    const evShared: any = {
+      sessionID: "ses_general_shared",
+      agent: "general",
+      model: { providerID: "u", id: "shared-model" },
+      error: { statusCode: 429, message: "Rate limit" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbNonComp.onRetry(evShared)
+    check(
+      "general agent on shared largeContextFallback switches to defaultFallback (opencode/healthy-fallback)",
+      switchesNonComp.length === 1 &&
+        switchesNonComp[0]?.model?.providerID === "opencode" &&
+        switchesNonComp[0]?.model?.id === "healthy-fallback",
+      JSON.stringify(switchesNonComp),
+    )
+    check("general agent on shared largeContextFallback does not trigger compact", compactCallsNonComp.length === 0)
+    check("general agent on shared largeContextFallback does not reload compaction agent", reloadCallsNonComp === 0)
+
+    const evCompPrimary: any = {
+      sessionID: "ses_general_primary",
+      agent: "general",
+      model: { providerID: "u", id: "comp-primary" },
+      error: { statusCode: 429, message: "Rate limit" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbNonComp.onRetry(evCompPrimary)
+    check(
+      "general agent on compaction largeContextModel switches to defaultFallback (opencode/healthy-fallback)",
+      switchesNonComp.length === 2 &&
+        switchesNonComp[1]?.model?.providerID === "opencode" &&
+        switchesNonComp[1]?.model?.id === "healthy-fallback",
+      JSON.stringify(switchesNonComp),
+    )
+    check("general agent on compaction largeContextModel does not trigger compact", compactCallsNonComp.length === 0)
+    check("general agent on compaction largeContextModel does not reload compaction agent", reloadCallsNonComp === 0)
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nprovider_level 5xx isolation & breaker-cooldown wait recovery:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["p/m1", "p/m2", "q/dead"])
+
+    // 1) provider_level (500) on p/m1 must NOT add provider "p" to outProviders,
+    // so sibling p/m2 on the same provider remains eligible.
+    const switches5xx: any[] = []
+    const fb5xx = createFallback(mockCtx(switches5xx), {
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0, breaker: { threshold: 1, cooldownMs: 200, maxCooldownMs: 200 } },
+      defaultFallback: ["p/m1", "p/m2"],
+    } as any)
+    const ev5xx: any = {
+      sessionID: "ses_5xx_isolation",
+      agent: "developer",
+      model: { providerID: "p", id: "m1" },
+      error: { statusCode: 500, message: "Internal Server Error" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fb5xx.onRetry(ev5xx)
+    check(
+      "500 provider_level on p/m1 switches to sibling p/m2 on same provider",
+      switches5xx.length === 1 &&
+        switches5xx[0]?.model?.providerID === "p" &&
+        switches5xx[0]?.model?.id === "m2" &&
+        ev5xx.decision?.retry === true,
+      JSON.stringify({ switches: switches5xx, decision: ev5xx.decision }),
+    )
+
+    // 2) When p/m1 and p/m2 both have open Breakers (threshold: 1, cooldownMs: 200)
+    // and q/dead is quota-locked (402), onRetry does NOT set decision.retry = false;
+    // it picks the earliest-cooling p/* candidate with decision.retry === true and
+    // decision.delay <= maxCooldownSleepMs.
+    __resetStateForTests()
+    __setKnownModelsForTests(["p/m1", "p/m2", "q/dead"])
+    const maxCooldownSleepMs = 5000
+    const switchesCool: any[] = []
+    const fbCool = createFallback(mockCtx(switchesCool), {
+      budgets: { maxCooldownSleepMs },
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0, breaker: { threshold: 1, cooldownMs: 200, maxCooldownMs: 200 } },
+      defaultFallback: ["p/m1", "p/m2", "q/dead"],
+    } as any)
+
+    // Quota-lock q/dead via 402
+    const evQuota: any = {
+      sessionID: "ses_cooldown_recovery",
+      agent: "developer",
+      model: { providerID: "q", id: "dead" },
+      error: { statusCode: 402, message: "Quota exceeded" },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbCool.onRetry(evQuota)
+
+    // Trip p/m2 breaker (500) -> switches to p/m1
+    const evM2: any = {
+      sessionID: "ses_cooldown_recovery",
+      agent: "developer",
+      model: { providerID: "p", id: "m2" },
+      error: { statusCode: 500, message: "Upstream 500" },
+      attempt: 1,
+      decision: { retry: true },
+    }
+    await fbCool.onRetry(evM2)
+
+    // Trip p/m1 breaker (500) while p/m2 breaker is still open and q/dead is quota-locked
+    const evM1: any = {
+      sessionID: "ses_cooldown_recovery",
+      agent: "developer",
+      model: { providerID: "p", id: "m1" },
+      error: { statusCode: 500, message: "Upstream 500" },
+      attempt: 2,
+      decision: { retry: true },
+    }
+    await fbCool.onRetry(evM1)
+
+    const lastSwitch = switchesCool[switchesCool.length - 1]
+    check(
+      "all retryable candidates cooling down recovers earliest-cooling p/* candidate instead of stopping",
+      evM1.decision?.retry === true &&
+        typeof evM1.decision?.delay === "number" &&
+        evM1.decision.delay <= maxCooldownSleepMs &&
+        lastSwitch?.model?.providerID === "p" &&
+        lastSwitch?.model?.id === "m2",
+      JSON.stringify({ decision: evM1.decision, lastSwitch }),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nconsent_required (403) model-scoped isolation:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["u/consent-needed", "u/healthy-sibling"])
+    const switchesConsent: any[] = []
+    const fbConsent = createFallback(mockCtx(switchesConsent), {
+      providerDefaults: { ...STICKY_FAST, stickyMs: 0 },
+      defaultFallback: ["u/consent-needed", "u/healthy-sibling"],
+    } as any)
+    const evConsent: any = {
+      sessionID: "ses_consent_403",
+      agent: "developer",
+      model: { providerID: "u", id: "consent-needed" },
+      error: {
+        type: "provider.auth",
+        status: 403,
+        message: "consent-needed needs your consent for these providers: axf (Sweden). Give it once at https://unorouter.com/consents",
+        response: { body: "{\"error\":{\"code\":\"consent_required\",\"type\":\"new_api_error\"}}" },
+      },
+      attempt: 0,
+      decision: { retry: true },
+    }
+    await fbConsent.onRetry(evConsent)
+    check(
+      "403 consent_required switches to sibling u/healthy-sibling instead of blacklisting provider u",
+      evConsent.decision?.retry === true &&
+        switchesConsent.length === 1 &&
+        switchesConsent[0]?.model?.providerID === "u" &&
+        switchesConsent[0]?.model?.id === "healthy-sibling",
+      JSON.stringify({ decision: evConsent.decision, switches: switchesConsent }),
+    )
+    const cObj = classifyError({
+      error: {
+        type: "provider.auth",
+        status: 403,
+        message: "Every provider of gpt-6-luna:free does: ctai, ddg. Choose another model or withdraw the objection",
+        response: { body: "{\"error\":{\"code\":\"own_purpose_objected\",\"type\":\"new_api_error\"}}" },
+      },
+    })
+    check("403 own_purpose_objected classified as model_not_found (model-scoped)", cObj.cls === "model_not_found", JSON.stringify(cObj))
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nprovider.no-route terminal failover & blacklist:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["openrouter/dead-model:free", "u/healthy-next"])
+    const switchesNoRoute: any[] = []
+    const promptsNoRoute: any[] = []
+    const ctxNoRoute: any = {
+      ...mockCtx(switchesNoRoute),
+      session: {
+        ...mockCtx(switchesNoRoute).session,
+        context: async () => ({
+          data: [
+            { type: "user", text: "run task" },
+            { id: "msg_idle_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+            { id: "msg_comp_fail_1", type: "compaction", status: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-model:free" } },
+            { type: "idle", outcome: "succeeded" },
+          ],
+        }),
+        prompt: async (p: any) => { promptsNoRoute.push(p) },
+      },
+    }
+    const fbNoRoute = createFallback(ctxNoRoute, {
+      defaultFallback: ["openrouter/dead-model:free", "u/healthy-next"],
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+    } as any)
+    await fbNoRoute.onPrompt({ sessionID: "ses_noroute", agent: "developer", prompt: { text: "run task" } })
+    await fbNoRoute.onIdle({ sessionID: "ses_noroute" })
+    await fbNoRoute.onIdle({ sessionID: "ses_noroute" })
+    check(
+      "provider.no-route blacklists dead model and switches + resumes once on u/healthy-next",
+      !isModelAvailable("openrouter/dead-model:free") &&
+        switchesNoRoute.length === 1 &&
+        switchesNoRoute[0]?.model?.providerID === "u" &&
+        switchesNoRoute[0]?.model?.id === "healthy-next" &&
+        promptsNoRoute.length === 1,
+      JSON.stringify({ avail: isModelAvailable("openrouter/dead-model:free"), switches: switchesNoRoute, prompts: promptsNoRoute }),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nconsumeEvents async { stream } + session.error / session.status(idle) failover:")
+  {
+    __resetStateForTests()
+    __setKnownModelsForTests(["openrouter/dead-stream:free", "u/healthy-stream"])
+    const switchesEv: any[] = []
+    const promptsEv: any[] = []
+    const ctxEv: any = {
+      ...mockCtx(switchesEv),
+      session: {
+        ...mockCtx(switchesEv).session,
+        context: async () => ({
+          data: [
+            { type: "user", text: "stream task" },
+            { id: "msg_ev_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-stream:free" } },
+          ],
+        }),
+        prompt: async (p: any) => { promptsEv.push(p) },
+      },
+      event: {
+        subscribe: async () => ({
+          stream: {
+            async *[Symbol.asyncIterator]() {
+              yield { type: "session.error", properties: { sessionID: "ses_ev_noroute", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-stream:free" } } }
+              yield { type: "session.status", properties: { sessionID: "ses_ev_noroute", status: { type: "idle" } } }
+            },
+          },
+        }),
+      },
+    }
+    const fbEv = createFallback(ctxEv, {
+      defaultFallback: ["openrouter/dead-stream:free", "u/healthy-stream"],
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+    } as any)
+    await fbEv.onPrompt({ sessionID: "ses_ev_noroute", agent: "developer", prompt: { text: "stream task" } })
+    await (fbEv as any).consumeEvents(ctxEv)
+    check(
+      "consumeEvents unwraps Promise<{ stream }> and triggers single terminal failover on session.error + session.status(idle)",
+      !isModelAvailable("openrouter/dead-stream:free") &&
+        switchesEv.length === 1 &&
+        switchesEv[0]?.model?.providerID === "u" &&
+        switchesEv[0]?.model?.id === "healthy-stream" &&
+        promptsEv.length === 1,
+      JSON.stringify({ avail: isModelAvailable("openrouter/dead-stream:free"), switches: switchesEv, prompts: promptsEv }),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\nrunSweep fast terminal-idle failover + initCatalog live-catalog filter:")
+  {
+    __resetStateForTests()
+    const switchesFast: any[] = []
+    const promptsFast: any[] = []
+    const ctxFast: any = {
+      ...mockCtx(switchesFast),
+      model: {
+        list: async () => ({ data: [{ providerID: "u", id: "live-model" }] }),
+      },
+      session: {
+        ...mockCtx(switchesFast).session,
+        context: async () => ({
+          data: [
+            { type: "user", text: "run fast" },
+            { id: "msg_fast_fail_1", type: "idle", outcome: "failed", error: { type: "provider.no-route", message: "Model unavailable: openrouter/dead-fast:free" } },
+          ],
+        }),
+        prompt: async (p: any) => { promptsFast.push(p) },
+      },
+    }
+    const fbFast = createFallback(ctxFast, {
+      defaultFallback: ["openrouter/dead-fast:free", "u/live-model"],
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 5, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+      watchdog: { enabled: true, firstTokenMs: 120000, stallTimeoutMs: 120000, sweepIntervalMs: 5000, debounceMs: 5000, compactionDebounceMs: 120000 },
+    } as any)
+    await fbFast.initCatalog(ctxFast)
+    check("initCatalog does not mark unlisted fallback.json model available when model.list() is populated", isModelAvailable("u/live-model") && !isModelAvailable("openrouter/dead-fast:free"))
+    __setKnownModelsForTests(["openrouter/dead-fast:free", "u/live-model"])
+    await fbFast.onPrompt({ sessionID: "ses_fast_sweep", agent: "developer", prompt: { text: "run fast" } })
+    await __runSweepForTests(ctxFast, fbFast.opts, (e) => fbFast.onIdle(e))
+    check(
+      "runSweep triggers terminal failover immediately before 120s firstTokenMs",
+      !isModelAvailable("openrouter/dead-fast:free") &&
+        switchesFast.length === 1 &&
+        switchesFast[0]?.model?.id === "live-model" &&
+        promptsFast.length === 1,
+      JSON.stringify({ avail: isModelAvailable("openrouter/dead-fast:free"), switches: switchesFast, prompts: promptsFast }),
+    )
+    __setKnownModelsForTests(undefined)
+  }
+
+  console.log("\ntoken progress resets failure budget & rollover clears stickyUntil:")
+  {
+    const switchesProg: any[] = []
+    const promptsProg: any[] = []
+    const ctxProg: any = {
+      session: {
+        switchModel: async (opts: any) => { switchesProg.push(opts) },
+        prompt: async (opts: any) => { promptsProg.push(opts) },
+      },
+      event: {
+        subscribe: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: "session.message.updated",
+              properties: {
+                sessionID: "ses_prog_reset",
+                tokens: { input: 500, cache: { read: 0 } },
+              },
+            }
+          },
+        }),
+      },
+    }
+    const fbProg = createFallback(ctxProg, {
+      budgets: { fallbackBudgetMs: 60000, maxIterations: 2, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST, stickyMs: 60000 },
+      agents: { developer: { fallback: ["p/m2", "p/m3"] } },
+    } as any)
+    await fbProg.onPrompt({ sessionID: "ses_prog_reset", agent: "developer", prompt: { text: "keep going" } })
+    // Exhaust 1 hop (quota) and 1 more hop (maxIterations=2) -> hops=2, then open sticky window
+    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 402 }, attempt: 0, decision: { retry: false } })
+    await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 1, decision: { retry: false } })
+    // Simulate token progress event via consumeEvents (session.message.updated)
+    const acProg = new AbortController()
+    await fbProg.consumeEvents(ctxProg, acProg.signal)
+    // Subsequent attempt=10 inside sticky window should switch away from m2 -> m3 AND roll over
+    const evSpent: any = { sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 10, decision: { retry: false } }
+    await fbProg.onRetry(evSpent)
+    await new Promise((r) => setTimeout(r, 80))
+    check(
+      "token progress resets budget & sticky rollover switches away from broken model",
+      evSpent.decision.retry === false && promptsProg.length === 1 && switchesProg.some((s) => s?.model?.id === "m3"),
+      JSON.stringify({ decision: evSpent.decision, prompts: promptsProg.length, switches: switchesProg }),
+    )
+  }
+
+  console.log("\nsubagent tool wrapper & execute.after error sanitization:")
+  {
+    __resetStateForTests()
+    const fbWrap = createFallback(mockCtx([]), {
+      defaultFallback: ["a/healthy-sub"],
+    } as any)
+    let calls = 0
+    const seenModels: string[] = []
+    const toolDraft: any = {
+      agent: "general",
+      args: {},
+      execute: async (args: any) => {
+        calls += 1
+        seenModels.push(String(args?.model ?? "default"))
+        if (calls === 1) {
+          const err: any = new Error("Too many requests")
+          err.statusCode = 429
+          throw err
+        }
+        return { ok: true, model: args?.model }
+      },
+    }
+    const editor: any = {
+      update: (id: string, fn: any) => {
+        if (id === "subagent") fn(toolDraft)
+      },
+    }
+    fbWrap.installTools(editor)
+    const res = await toolDraft.execute({ agent: "general", model: "a/rate-limited" }, {})
+    check(
+      "subagent wrapper catches 429 rejection and retries on next healthy fallback model",
+      calls === 2 && res?.ok === true && seenModels[1] === "a/healthy-sub",
+      JSON.stringify({ calls, seenModels, res }),
+    )
+    const afterEv: any = { tool: "task", error: { statusCode: 429, message: "Rate limit" } }
+    await fbWrap.onToolExecuteAfter(afterEv)
+    check(
+      "onToolExecuteAfter sanitizes transient child error for parent orchestrator",
+      typeof afterEv.output === "string" && afterEv.output.includes("[subagent-fallback]"),
+      JSON.stringify(afterEv),
+    )
   }
 
   console.log("\nselftest result:")

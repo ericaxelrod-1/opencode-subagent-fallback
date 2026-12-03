@@ -25,7 +25,7 @@
  *   6. compaction/overflow pre-emption
  *   7. cleanup, telemetry, redaction
  */
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 const QUOTA_THRESHOLD_MS = 600000; // 10 min: beyond this a rate limit is a quota, not a blip
@@ -69,18 +69,69 @@ function errorText(err) {
     return text.toLowerCase();
 }
 /**
- * V1 quota text parser: derive the blocked-until reset hint ("resets in Ns" /
- * "retry in Ns") from the error text (message + response body) into a duration.
+ * Uniform quota text parser: derive the blocked-until reset hint from error text
+ * (message + response body) into a duration in milliseconds.
+ * Handles compound relative times ("in 17 h 3 min"), absolute UTC clock times ("at 00:00 UTC"),
+ * and standard unit durations ("resets in 3600s"). Enforces positive finite output.
  */
 export function parseQuotaBlockedUntil(err) {
     const text = errorText(err);
-    const m = /resets?\s+(?:in|at|:)\s*(\d+(?:\.\d+)?)\s*(\w+)?/.exec(text) ?? /retry\s+in\s+(\d+(?:\.\d+)?)\s*(\w+)?/.exec(text);
-    if (!m)
+    if (!text)
         return undefined;
-    const n = Number(m[1]);
-    const unit = String(m[2] ?? "seconds").toLowerCase();
-    const mult = /ms$/.test(unit) ? 1 : /second|sec/.test(unit) ? 1000 : /minute|min/.test(unit) ? 60000 : /hour|hr/.test(unit) ? 3600000 : /day/.test(unit) ? 86400000 : 1000;
-    return n * mult;
+    // 1. Compound relative duration: e.g. "in 17 h 3 min", "17 hours 3 minutes", "after 2h 15m 30s"
+    const comp = /(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:h|hr|hours?)\s*(?:(?:and|,)?\s*(\d+(?:\.\d+)?)\s*(?:m|min|minutes?))?(?:\s*(?:(?:and|,)?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)))?/i.exec(text);
+    if (comp) {
+        const hrs = Number(comp[1]) || 0;
+        const mins = Number(comp[2]) || 0;
+        const secs = Number(comp[3]) || 0;
+        const totalMs = (hrs * 3600 + mins * 60 + secs) * 1000;
+        if (totalMs > 0)
+            return totalMs;
+    }
+    // 2. Compound minutes + seconds: e.g. "in 5 min 30 sec", "5m 30s"
+    const minSec = /(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:m|min|minutes?)\s*(?:(?:and|,)?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?))/i.exec(text);
+    if (minSec) {
+        const mins = Number(minSec[1]) || 0;
+        const secs = Number(minSec[2]) || 0;
+        const totalMs = (mins * 60 + secs) * 1000;
+        if (totalMs > 0)
+            return totalMs;
+    }
+    // 3. Absolute UTC timestamp: e.g. "resets at 00:00 UTC", "at 14:30:00 UTC"
+    const utc = /resets?\s+at\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*utc/i.exec(text);
+    if (utc) {
+        const targetH = Number(utc[1]);
+        const targetM = Number(utc[2]);
+        const targetS = Number(utc[3] ?? "0");
+        if (targetH >= 0 && targetH < 24 && targetM >= 0 && targetM < 60) {
+            const nowDate = new Date();
+            const targetDate = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate(), targetH, targetM, targetS));
+            let delta = targetDate.getTime() - nowDate.getTime();
+            if (delta <= 0) {
+                delta += 86400000; // Next occurrence tomorrow
+            }
+            if (delta > 0)
+                return delta;
+        }
+    }
+    // 4. Standard single duration: e.g. "resets in 45s", "retry in 30 seconds", "resets in 2 hours"
+    const single = /resets?\s+(?:in|:)\s*(\d+(?:\.\d+)?)\s*(\w+)?/i.exec(text) ??
+        /retry\s+in\s+(\d+(?:\.\d+)?)\s*(\w+)?/i.exec(text);
+    if (single) {
+        const n = Number(single[1]);
+        if (Number.isFinite(n) && n > 0) {
+            const unit = String(single[2] ?? "seconds").toLowerCase();
+            const mult = /ms$/.test(unit) ? 1 :
+                /second|sec|^s$/.test(unit) ? 1000 :
+                    /minute|min|^m$/.test(unit) ? 60000 :
+                        /hour|hr|^h$/.test(unit) ? 3600000 :
+                            /day|^d$/.test(unit) ? 86400000 : 1000;
+            const totalMs = n * mult;
+            if (totalMs > 0)
+                return totalMs;
+        }
+    }
+    return undefined;
 }
 /** V2 `SessionError.Error.type` taxonomy (provider.*), falling back to status/message heuristics. */
 function errTypeOf(err, status) {
@@ -130,15 +181,23 @@ export function classifyError(err) {
     const name = e?.name ?? "";
     const msg = String(e?.message ?? err?.message ?? "").toLowerCase();
     const type = errTypeOf(err, status);
-    const retryAfterMs = (typeof e?.retryAfterMs === "number" && e.retryAfterMs > 0 ? e.retryAfterMs : undefined) ??
-        parseQuotaBlockedUntil(err) ??
+    const parsedQuotaMs = parseQuotaBlockedUntil(err);
+    const retryAfterMs = (typeof e?.retryAfterMs === "number" && Number.isFinite(e.retryAfterMs) && e.retryAfterMs > 0 ? e.retryAfterMs : undefined) ??
+        (typeof parsedQuotaMs === "number" && Number.isFinite(parsedQuotaMs) && parsedQuotaMs > 0 ? parsedQuotaMs : undefined) ??
         headerRetryAfter(e?.responseHeaders) ??
         headerRetryAfter(e?.response?.headers) ??
         headerRetryAfter(err?.responseHeaders);
-    if (status === undefined) {
-        const m = /status(?:_code)?\s*[:=]\s*(\d{3})/i.exec(msg);
+    const fullText = errorText(err).toLowerCase();
+    if (status === undefined || status === 200) {
+        const m = /status(?:_code)?\s*[:=]\s*(\d{3})/i.exec(fullText);
         if (m)
             status = Number(m[1]);
+    }
+    if (fullText.includes("consent_required") ||
+        fullText.includes("needs your consent for these providers") ||
+        fullText.includes("own_purpose_objected") ||
+        fullText.includes("withdraw the objection")) {
+        return { cls: "model_not_found", retryAfterMs, detail: "model consent/policy required" };
     }
     if (type === "provider.auth" || type === "auth" || name === "ProviderAuthError" || status === 401)
         return { cls: "auth", retryAfterMs, detail: "auth" };
@@ -148,6 +207,7 @@ export function classifyError(err) {
     if (type === "provider.quota" || type === "quota" || status === 402)
         return { cls: "quota", retryAfterMs, detail: "quota" };
     if (type === "provider.not-found" ||
+        type === "provider.no-route" ||
         type === "not-found" ||
         status === 404 ||
         msg.includes("model not found") ||
@@ -159,11 +219,15 @@ export function classifyError(err) {
     if (type === "context_overflow" ||
         type === "context" ||
         status === 413 ||
-        msg.includes("context length") ||
-        msg.includes("maximum context") ||
-        msg.includes("context_length_exceeded") ||
-        msg.includes("too many tokens") ||
-        msg.includes("request too large")) {
+        fullText.includes("context length") ||
+        fullText.includes("maximum context") ||
+        fullText.includes("context_length_exceeded") ||
+        fullText.includes("too many tokens") ||
+        fullText.includes("request too large") ||
+        fullText.includes("input too long") ||
+        fullText.includes("err_conversation_limit") ||
+        fullText.includes("prompt is too long") ||
+        fullText.includes("token limit")) {
         return { cls: "context_too_large", retryAfterMs, detail: "context too large" };
     }
     if (name === "MessageOutputLengthError" ||
@@ -175,6 +239,8 @@ export function classifyError(err) {
         // benching (streak-bounded at the walk), but it still fails over.
         return { cls: "transient", retryAfterMs, detail: "truncated/empty completion" };
     }
+    if ((status !== undefined && status >= 500) || (type === "provider.internal" && status === undefined))
+        return { cls: "provider_level", retryAfterMs, detail: "5xx" };
     const is429 = type === "provider.rate-limit" ||
         type === "rate-limit" ||
         status === 429 ||
@@ -203,8 +269,6 @@ export function classifyError(err) {
             return { cls: "quota", retryAfterMs, detail: "quota" };
         return { cls: "transient", retryAfterMs, detail: "rate limited" };
     }
-    if ((status !== undefined && status >= 500) || (type === "provider.internal" && status === undefined))
-        return { cls: "provider_level", retryAfterMs, detail: "5xx" };
     if (msg.includes("503") ||
         msg.includes("502") ||
         msg.includes("unavailable") ||
@@ -272,6 +336,9 @@ const DEFAULTS = {
     budgetMs: 600000,
     maxIterations: 10,
     compactionRatio: 0.4,
+    // consoleLogging: Suppresses all fallback, retry, and breaker output to stdout/stderr when false (default: false).
+    // Silent resilience: hides internal model failover traces from parent orchestrator agents to prevent panic.
+    consoleLogging: false,
     budgets: {
         fallbackBudgetMs: 600000,
         maxIterations: 10,
@@ -317,10 +384,11 @@ function resolveOpts(opts) {
     const watchdog = { ...DEFAULTS.watchdog, ...(o.watchdog ?? {}) };
     const parentWatchdog = { ...DEFAULTS.parentWatchdog, ...(o.parentWatchdog ?? {}) };
     const providerDefaults = { ...DEFAULTS.providerDefaults, ...(o.providerDefaults ?? {}) };
-    return {
+    const out = {
         budgetMs: typeof o.budgetMs === "number" ? o.budgetMs : budgets.fallbackBudgetMs,
         maxIterations: budgets.maxIterations,
         compactionRatio: budgets.compactionRatio,
+        consoleLogging: typeof o.consoleLogging === "boolean" ? o.consoleLogging : DEFAULTS.consoleLogging,
         budgets,
         interceptor,
         watchdog,
@@ -328,6 +396,19 @@ function resolveOpts(opts) {
         providerDefaults,
         providers: { ...DEFAULTS.providers, ...(o.providers ?? {}) },
     };
+    if (o.agents)
+        out.agents = o.agents;
+    if (o.defaultFallback)
+        out.defaultFallback = o.defaultFallback;
+    if (o.defaultLargeContextModel)
+        out.defaultLargeContextModel = o.defaultLargeContextModel;
+    if (o.defaultLargeContextFallback)
+        out.defaultLargeContextFallback = o.defaultLargeContextFallback;
+    if (o.largeContextModel)
+        out.largeContextModel = o.largeContextModel;
+    if (o.largeContextFallback)
+        out.largeContextFallback = o.largeContextFallback;
+    return out;
 }
 /** Merge a raw provider config over a base (base keys win on undefined). */
 function mergeProvider(raw, base = DEFAULTS.providerDefaults) {
@@ -470,6 +551,12 @@ export function loadState(dir) {
                     blockedUntilByModel.set(m, until);
             }
         }
+        if (raw.unavailableModels && typeof raw.unavailableModels === "object") {
+            for (const [m, until] of Object.entries(raw.unavailableModels)) {
+                if (typeof until === "number" && until > t)
+                    unavailableModels.set(m, until);
+            }
+        }
     }
     catch { }
 }
@@ -485,7 +572,12 @@ export function saveState() {
             if (until > t)
                 activeBlocks[m] = until;
         }
-        writeFileSync(file, JSON.stringify({ blockedUntil: activeBlocks, savedAt: t }, null, 2), "utf8");
+        const activeUnavailable = {};
+        for (const [m, until] of unavailableModels.entries()) {
+            if (until > t)
+                activeUnavailable[m] = until;
+        }
+        writeFileSync(file, JSON.stringify({ blockedUntil: activeBlocks, unavailableModels: activeUnavailable, savedAt: t }, null, 2), "utf8");
     }
     catch { }
 }
@@ -554,10 +646,18 @@ function loadRoot(ctx) {
     const fallbackBudgetMs = budgets.fallbackBudgetMs;
     const maxIterations = budgets.maxIterations;
     const compactionRatio = budgets.compactionRatio;
+    // Console output suppression (Silent Resilience):
+    // Suppress stderr/stdout fallback traces by default to keep orchestrator agents calm.
+    const consoleLogging = typeof raw.consoleLogging === "boolean"
+        ? raw.consoleLogging
+        : typeof defaults.consoleLogging === "boolean"
+            ? defaults.consoleLogging
+            : DEFAULTS.consoleLogging;
     return {
         budgetMs: fallbackBudgetMs,
         maxIterations,
         compactionRatio,
+        consoleLogging,
         budgets,
         interceptor,
         watchdog,
@@ -622,14 +722,25 @@ const blockedUntilByModel = new Map();
 const lastCompactAt = new Map();
 const MAX_SESSIONS = 256;
 let modelLimitsCache;
+let rawModelLimitsCache;
 let knownModelsCache;
+const unavailableModels = new Map();
+const UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000;
+const compactionModelOverrides = new Map();
+const handledTerminalMsgIds = new Set();
+let latestCompactionModelOverride;
 export function __resetStateForTests() {
     sessions.clear();
     breakersByModel.clear();
     blockedUntilByModel.clear();
+    unavailableModels.clear();
     lastCompactAt.clear();
     modelLimitsCache = undefined;
+    rawModelLimitsCache = undefined;
     knownModelsCache = undefined;
+    compactionModelOverrides.clear();
+    handledTerminalMsgIds.clear();
+    latestCompactionModelOverride = undefined;
     const dir = currentConfigDir || (process.env.OPENCODE_CONFIG_DIR ?? "");
     if (dir) {
         try {
@@ -641,6 +752,14 @@ export function __resetStateForTests() {
 /** Test seam: inject model context limits (providerID/id -> context window). */
 export function __setModelLimitsForTests(limits) {
     modelLimitsCache = new Map(Object.entries(limits));
+    rawModelLimitsCache = new Map(Object.entries(limits));
+}
+export function __setRawModelLimitsForTests(limits) {
+    if (!limits) {
+        rawModelLimitsCache = undefined;
+        return;
+    }
+    rawModelLimitsCache = new Map(Object.entries(limits));
 }
 /** Test seam: inject known models for catalog validation tests. */
 export function __setKnownModelsForTests(models) {
@@ -671,6 +790,47 @@ export function usableContextLimit(info) {
         return undefined;
     const reserve = Math.max(Math.floor(raw * 0.15), raw >= 40000 ? 20000 : 0);
     return Math.max(0, raw - reserve);
+}
+/**
+ * Raw context ceiling (nominal window) for compaction ratio calculation,
+ * avoiding compounding double-reserves on models where input limit < context limit.
+ */
+export function rawContextLimit(info) {
+    const ctx0 = info?.limit?.context;
+    const inp0 = info?.limit?.input;
+    if (typeof ctx0 === "number" && ctx0 > 0)
+        return ctx0;
+    if (typeof inp0 === "number" && inp0 > 0)
+        return inp0;
+    return undefined;
+}
+/**
+ * Dynamic compaction ratio on a continuous logarithmic curve:
+ * Smaller context windows get a higher threshold (smaller margin, up to 85%),
+ * while 1M+ windows scale down to baseRatio (default 0.40 = 40%, 60% margin).
+ *
+ * Formula:
+ *   W <= 32k: 0.85
+ *   W >= 1M:  baseRatio (default 0.40)
+ *   In between: linear interpolation on log2 scale between 32k (0.85) and 1M (baseRatio).
+ */
+export function dynamicCompactionRatio(limit, baseRatio = DEFAULTS.compactionRatio) {
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0)
+        return baseRatio;
+    const W_MIN = 32768; // 32k (2^15)
+    const W_MAX = 1048576; // 1M (2^20)
+    const MAX_RATIO = 0.85;
+    const MIN_RATIO = Math.min(baseRatio, MAX_RATIO);
+    if (limit <= W_MIN)
+        return MAX_RATIO;
+    if (limit >= W_MAX)
+        return MIN_RATIO;
+    const logMin = Math.log2(W_MIN);
+    const logMax = Math.log2(W_MAX);
+    const logW = Math.log2(limit);
+    const factor = (logMax - logW) / (logMax - logMin);
+    const ratio = MIN_RATIO + (MAX_RATIO - MIN_RATIO) * factor;
+    return Math.round(ratio * 1000) / 1000;
 }
 export async function initCatalog(ctx) {
     try {
@@ -705,6 +865,97 @@ export async function initCatalog(ctx) {
             modelLimitsCache = limits;
             logLine(`catalog initialized: ${models.size / 2} model variants indexed`);
         }
+        // Also index custom providers and models configured in opencode.json
+        try {
+            const dir = configDir(ctx);
+            const opencodeJsonPath = join(dir, "opencode.json");
+            if (existsSync(opencodeJsonPath)) {
+                const opencodeCfg = parseJsonWithComments(readFileSync(opencodeJsonPath, "utf8"));
+                if (opencodeCfg && typeof opencodeCfg === "object" && opencodeCfg.provider) {
+                    const mCache = knownModelsCache ?? new Set();
+                    const lCache = modelLimitsCache ?? new Map();
+                    for (const [pName, pVal] of Object.entries(opencodeCfg.provider)) {
+                        const pObj = pVal;
+                        if (pObj?.models && typeof pObj.models === "object") {
+                            for (const [mName, mVal] of Object.entries(pObj.models)) {
+                                const mObj = mVal;
+                                const full = `${pName}/${mName}`;
+                                mCache.add(full);
+                                mCache.add(full.toLowerCase());
+                                mCache.add(mName);
+                                mCache.add(mName.toLowerCase());
+                                const ctxLim = mObj?.limit?.context;
+                                if (typeof ctxLim === "number" && ctxLim > 0) {
+                                    const usable = Math.max(1, ctxLim - (mObj?.limit?.output ?? 0));
+                                    lCache.set(full, usable);
+                                    lCache.set(full.toLowerCase(), usable);
+                                    lCache.set(mName, usable);
+                                    lCache.set(mName.toLowerCase(), usable);
+                                }
+                            }
+                        }
+                    }
+                    knownModelsCache = mCache;
+                    modelLimitsCache = lCache;
+                }
+            }
+        }
+        catch (err) {
+            logLine(`catalog: indexing opencode.json models failed: ${String(err)}`);
+        }
+        // Only fall back to indexing fallback.json targets when ctx.model.list() /
+        // opencode.json produced an empty catalog; otherwise dead models listed in
+        // fallback.json would be treated as available at startup.
+        if (!knownModelsCache || knownModelsCache.size === 0) {
+            try {
+                const fbFile = loadFallbackFile(ctx);
+                const fbModels = [];
+                if (fbFile?.defaultLargeContextModel)
+                    fbModels.push(fbFile.defaultLargeContextModel);
+                if (fbFile?.defaultFallback) {
+                    for (const e of fbFile.defaultFallback)
+                        fbModels.push(typeof e === "string" ? e : e.model);
+                }
+                if (fbFile?.defaultLargeContextFallback) {
+                    for (const e of fbFile.defaultLargeContextFallback)
+                        fbModels.push(typeof e === "string" ? e : e.model);
+                }
+                if (fbFile?.agents) {
+                    for (const ag of Object.values(fbFile.agents)) {
+                        if (ag?.largeContextModel)
+                            fbModels.push(ag.largeContextModel);
+                        if (ag?.fallback) {
+                            for (const e of ag.fallback)
+                                fbModels.push(typeof e === "string" ? e : e.model);
+                        }
+                        if (ag?.largeContextFallback) {
+                            for (const e of ag.largeContextFallback)
+                                fbModels.push(typeof e === "string" ? e : e.model);
+                        }
+                    }
+                }
+                if (fbModels.length > 0) {
+                    const mCache = new Set();
+                    for (const m of fbModels) {
+                        if (!m || typeof m !== "string")
+                            continue;
+                        const full = fmtModel(m);
+                        mCache.add(full);
+                        mCache.add(full.toLowerCase());
+                        const slash = full.indexOf("/");
+                        if (slash !== -1) {
+                            const id = full.slice(slash + 1);
+                            mCache.add(id);
+                            mCache.add(id.toLowerCase());
+                        }
+                    }
+                    knownModelsCache = mCache;
+                }
+            }
+            catch (err) {
+                logLine(`catalog: indexing fallback.json models failed: ${String(err)}`);
+            }
+        }
     }
     catch (err) {
         logLine(`catalog initialization failed: ${String(err)}`);
@@ -716,6 +967,12 @@ export function isModelAvailable(model) {
     const key = fmtModel(model);
     if (!key || key === "unknown" || key === "undefined")
         return false;
+    const unavailUntil = unavailableModels.get(key.toLowerCase());
+    if (unavailUntil !== undefined) {
+        if (unavailUntil > now())
+            return false;
+        unavailableModels.delete(key.toLowerCase());
+    }
     if (!knownModelsCache || knownModelsCache.size === 0)
         return true;
     if (knownModelsCache.has(key) || knownModelsCache.has(key.toLowerCase()))
@@ -732,16 +989,16 @@ export function markModelUnavailable(model) {
     const key = fmtModel(model);
     if (!key)
         return;
+    unavailableModels.set(key.toLowerCase(), now() + UNAVAILABLE_TTL_MS);
     if (knownModelsCache) {
         knownModelsCache.delete(key);
         knownModelsCache.delete(key.toLowerCase());
-        const slash = key.indexOf("/");
-        if (slash !== -1) {
-            const id = key.slice(slash + 1);
-            knownModelsCache.delete(id);
-            knownModelsCache.delete(id.toLowerCase());
+        if (!key.includes("/")) {
+            knownModelsCache.delete(key);
+            knownModelsCache.delete(key.toLowerCase());
         }
     }
+    saveState();
     logLine(`model marked unavailable: ${key}`);
 }
 export function isModelHealthyNow(model) {
@@ -756,19 +1013,44 @@ export function isModelHealthyNow(model) {
         return false;
     return true;
 }
-function fallbackChainFor(ctx, agent) {
+function fallbackChainFor(ctx, agent, opts) {
     const fbFile = loadFallbackFile(ctx);
     const list = [];
-    const agentFb = agent ? fbFile?.agents?.[agent] : undefined;
-    list.push(...(agentFb?.fallback ?? []));
-    list.push(...(agentFb?.largeContextFallback ?? []));
-    list.push(...(fbFile?.defaultFallback ?? []));
-    list.push(...(fbFile?.defaultLargeContextFallback ?? []));
+    const sources = [opts, fbFile].filter(Boolean);
+    if (agent === "compaction") {
+        for (const src of sources) {
+            const agentFb = src.agents?.compaction;
+            if (agentFb?.largeContextModel)
+                list.push(agentFb.largeContextModel);
+            if (agentFb?.largeContextFallback)
+                list.push(...agentFb.largeContextFallback);
+            if (agentFb?.fallback)
+                list.push(...agentFb.fallback);
+            if (src.defaultLargeContextFallback)
+                list.push(...src.defaultLargeContextFallback);
+            if (src.largeContextFallback)
+                list.push(...src.largeContextFallback);
+        }
+    }
+    else {
+        for (const src of sources) {
+            const agentFb = agent ? src.agents?.[agent] : undefined;
+            if (agentFb?.fallback)
+                list.push(...agentFb.fallback);
+            if (agentFb?.largeContextFallback)
+                list.push(...agentFb.largeContextFallback);
+            if (src.defaultFallback)
+                list.push(...src.defaultFallback);
+            if (src.defaultLargeContextFallback)
+                list.push(...src.defaultLargeContextFallback);
+        }
+    }
     const models = list.map((e) => (typeof e === "string" ? e : e.model)).filter((m) => typeof m === "string" && m.length > 0);
     return [...new Set(models)];
 }
-function stateFor(ctx, sid, seat, agent, opts) {
-    let st = sessions.get(sid);
+function stateFor(ctx, sid, seat, agent, opts, stateKey) {
+    const key = stateKey ?? sid;
+    let st = sessions.get(key);
     if (st)
         return st;
     if (sessions.size >= MAX_SESSIONS) {
@@ -776,7 +1058,8 @@ function stateFor(ctx, sid, seat, agent, opts) {
         if (oldest !== undefined)
             sessions.delete(oldest);
     }
-    const chain = fallbackChainFor(ctx, agent).length > 0 ? fallbackChainFor(ctx, agent) : [HARDCODED_FALLBACK_TARGET];
+    const resolvedChain = fallbackChainFor(ctx, agent, opts);
+    const chain = resolvedChain.length > 0 ? resolvedChain : (agent === "compaction" ? [] : [HARDCODED_FALLBACK_TARGET]);
     st = {
         sid,
         chain,
@@ -789,6 +1072,7 @@ function stateFor(ctx, sid, seat, agent, opts) {
         rePrompts: 0,
         opts: opts ?? DEFAULTS,
         prompt: undefined,
+        promptPending: false,
         breakers: new Map(),
         blockedUntil: new Map(),
         tokens: 0,
@@ -798,7 +1082,7 @@ function stateFor(ctx, sid, seat, agent, opts) {
         hops: 0,
         lastAttempt: -1,
     };
-    sessions.set(sid, st);
+    sessions.set(key, st);
     return st;
 }
 function enqueue(sid, fn) {
@@ -814,8 +1098,9 @@ function enqueue(sid, fn) {
  * server's attempt counter reveals a turn boundary the prompt hook missed.
  */
 function resetTurnState(st, ctx, agent) {
-    const chain = fallbackChainFor(ctx, agent ?? st.agent);
-    st.chain = chain.length > 0 ? chain : [HARDCODED_FALLBACK_TARGET];
+    const targetAgent = agent ?? st.agent;
+    const resolvedChain = fallbackChainFor(ctx, targetAgent, st.opts);
+    st.chain = resolvedChain.length > 0 ? resolvedChain : (targetAgent === "compaction" ? [] : [HARDCODED_FALLBACK_TARGET]);
     st.tried = new Set();
     st.permFailed = new Set();
     st.switched = false;
@@ -860,13 +1145,19 @@ function breakerFor(st, key) {
     }
     return b;
 }
-/** Rough conversation-size estimate: accumulated context tokens + current prompt. */
+/** Rough conversation-size estimate: accumulated context tokens + pending prompt (if not yet in tokens). */
 function conversationTokens(st) {
     const text = typeof st?.prompt?.text === "string" ? st.prompt.text : "";
     const ratio = st?.opts?.budgets?.charsPerToken ?? DEFAULTS.budgets.charsPerToken;
     const r = ratio > 0 ? ratio : 4;
     const promptTokens = Math.ceil(text.length / r);
-    return (st?.tokens ?? 0) + promptTokens;
+    if (st?.tokens && st.tokens > 0) {
+        if (st.promptPending && promptTokens > 0) {
+            return st.tokens + promptTokens;
+        }
+        return st.tokens;
+    }
+    return promptTokens;
 }
 function lastTokenCount(msgs) {
     const m = lastAssistantInTurn(msgs);
@@ -890,6 +1181,9 @@ async function hydrateSessionTokens(ctx, st) {
         const tok = lastTokenCount(msgs);
         if (tok > 0) {
             st.tokens = tok;
+            if (!st.prompt?.text) {
+                st.promptPending = false;
+            }
         }
     }
     catch { /* best effort */ }
@@ -922,7 +1216,8 @@ export function recordModelFailure(failedKey, c, fbOpts, st) {
         b.recordFailure();
     }
     if (c.cls === "quota") {
-        const reset = c.retryAfterMs ?? fbOpts.budgets?.quotaThresholdMs ?? QUOTA_THRESHOLD_MS;
+        const rawReset = typeof c.retryAfterMs === "number" && Number.isFinite(c.retryAfterMs) && c.retryAfterMs > 0 ? c.retryAfterMs : undefined;
+        const reset = rawReset ?? fbOpts.budgets?.quotaThresholdMs ?? QUOTA_THRESHOLD_MS;
         const until = now() + reset;
         blockedUntilByModel.set(failedKey, until);
         if (st)
@@ -983,267 +1278,453 @@ async function pickLargeContext(ctx, st, agent, anchorKey) {
     }
     return undefined;
 }
+function isCompactionModel(modelKey, ctx, opts) {
+    if (!modelKey)
+        return false;
+    const norm = fmtModel(modelKey).toLowerCase();
+    const candidates = [];
+    const fbFile = loadFallbackFile(ctx);
+    for (const src of [opts, fbFile]) {
+        if (!src)
+            continue;
+        if (src.agents?.compaction?.largeContextModel)
+            candidates.push(src.agents.compaction.largeContextModel);
+    }
+    return candidates.some((c) => c && fmtModel(c).toLowerCase() === norm);
+}
 export function createFallback(ctx, opts) {
     const fbOpts = resolveOpts(opts ?? loadRoot(ctx));
-    const log = logLine;
+    setGlobalConsoleLogging(fbOpts.consoleLogging ?? false);
+    const log = (msg) => logLine(msg, fbOpts);
     // ── retry hook: classify → sticky / failover / force retry (step 1 + step 2) ──
     const onRetry = async (e) => {
         try {
-            // F3: auxiliary calls (compaction) arrive with agent "compaction" and resolve
-            // their own model before entering the retry loop — never switch for them.
+            const c = classifyError(e?.error);
+            const failedKey = fmtModel(e?.model);
+            // F3: auxiliary calls (compaction) arrive with agent "compaction", type "compaction",
+            // or using the configured compaction model — resolve their own model before entering
+            // the retry loop — never switch for them.
             // However, record failures, trip breakers/quotas, reload agents, and abort non-transient retries.
-            if (e?.agent === "compaction") {
-                const c = classifyError(e?.error);
-                const failedKey = fmtModel(e?.model);
+            let isCompaction = e?.agent === "compaction" ||
+                e?.type === "compaction" ||
+                e?.action === "compaction" ||
+                (!e?.agent && isCompactionModel(failedKey, ctx, fbOpts));
+            if (!isCompaction && !e?.agent && ctx?.session?.messages && e?.sessionID) {
+                try {
+                    const msgs = await readFlatMessages(ctx, e.sessionID);
+                    const lastMsg = msgs[msgs.length - 1];
+                    if (lastMsg?.type === "compaction" || lastMsg?.compaction === true) {
+                        isCompaction = true;
+                    }
+                }
+                catch { }
+            }
+            const stateKey = isCompaction ? `${e.sessionID}:compaction` : e.sessionID;
+            let compactionReloaded = false;
+            const reloadCompactionAgent = async () => {
+                if (!isCompaction || compactionReloaded)
+                    return;
+                compactionReloaded = true;
+                await Promise.resolve(ctx?.agent?.reload?.()).catch(() => undefined);
+            };
+            if (isCompaction) {
                 log(`retry ${e.sessionID}: agent=compaction model=${failedKey} -> ${c.cls} (${c.detail})`);
-                recordModelFailure(failedKey, c, fbOpts, sessions.get(e.sessionID));
+                recordModelFailure(failedKey, c, fbOpts, sessions.get(stateKey));
                 if (c.cls === "model_not_found")
                     markModelUnavailable(failedKey);
-                void Promise.resolve(ctx?.agent?.reload?.()).catch(() => undefined);
-                if (c.cls !== "transient") {
-                    e.decision = { retry: false };
+                if (compactionModelOverrides.get(e.sessionID) === failedKey) {
+                    compactionModelOverrides.delete(e.sessionID);
                 }
-                return;
+                if (latestCompactionModelOverride === failedKey) {
+                    latestCompactionModelOverride = undefined;
+                }
             }
-            const c = classifyError(e?.error);
-            log(`retry ${e.sessionID}: ${fmtModel(e?.model)} attempt=${e?.attempt} -> ${c.cls}${c.detail ? ` (${c.detail})` : ""}${c.retryAfterMs !== undefined ? ` retryAfterMs=${c.retryAfterMs}` : ""}`);
-            // O2: the retry hook is not called once the budget is spent; treat
-            // `attempt` as the hard signal anyway and never advance beyond it.
-            const spent = typeof e?.attempt === "number" && e.attempt >= MAX_RETRY_ATTEMPTS;
-            if (c.cls === "fatal") {
-                log(`retry ${e.sessionID}: fatal — keeping default decision`);
-                return;
+            else {
+                log(`retry ${e.sessionID}: ${failedKey} attempt=${e?.attempt} -> ${c.cls}${c.detail ? ` (${c.detail})` : ""}${c.retryAfterMs !== undefined ? ` retryAfterMs=${c.retryAfterMs}` : ""}`);
             }
-            const existingSt = sessions.get(e.sessionID);
-            const existingBudget = existingSt?.opts?.budgets ?? fbOpts.budgets;
-            const existingMaxIters = existingBudget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
-            const canRollover = spent &&
-                !!existingSt &&
-                (existingSt.hops === 0 || now() < existingSt.deadline) &&
-                existingSt.hops < existingMaxIters &&
-                typeof ctx?.session?.prompt === "function";
-            if (spent && !canRollover) {
-                log(`retry ${e.sessionID}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — keeping default decision`);
-                unregisterLiveness(e.sessionID);
-                return;
-            }
-            const scheduleRolloverIfSpent = () => {
-                if (!canRollover || e?.decision?.retry !== true)
+            try {
+                // O2: the retry hook is not called once the budget is spent; treat
+                // `attempt` as the hard signal anyway and never advance beyond it.
+                const spent = typeof e?.attempt === "number" && e.attempt >= MAX_RETRY_ATTEMPTS;
+                if (c.cls === "fatal") {
+                    log(`retry ${e.sessionID}: fatal — keeping default decision`);
                     return;
-                const delay = typeof e.decision.delay === "number" && Number.isFinite(e.decision.delay) && e.decision.delay > 0 ? e.decision.delay : 0;
-                e.decision = { retry: false };
-                const sid = e.sessionID;
-                const stCur = sessions.get(sid);
-                if (!stCur)
+                }
+                const existingSt = sessions.get(stateKey);
+                const existingBudget = existingSt?.opts?.budgets ?? fbOpts.budgets;
+                const existingMaxIters = existingBudget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
+                const canRollover = spent &&
+                    !isCompaction &&
+                    !!existingSt &&
+                    (existingSt.hops === 0 || now() < existingSt.deadline) &&
+                    existingSt.hops < existingMaxIters &&
+                    typeof ctx?.session?.prompt === "function";
+                if (spent && !canRollover) {
+                    log(`retry ${e.sessionID}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — keeping default decision`);
+                    unregisterLiveness(e.sessionID);
                     return;
-                stCur.lastAttempt = -1;
-                deferLiveness(sid, delay + 50);
-                log(`retry ${sid}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — rolling over to fresh step in ${delay}ms`);
-                const timer = setTimeout(() => {
-                    rolloverTimers.delete(timer);
-                    const payload = stCur.prompt;
-                    recoveringSessions.add(sid);
-                    Promise.resolve(ctx?.session?.prompt?.({
-                        sessionID: sid,
-                        text: payload?.text ?? CONTINUE_PROMPT,
-                        files: payload?.files,
-                        agents: payload?.agents,
-                        skills: payload?.skills,
-                        delivery: payload?.delivery,
-                        resume: payload?.resume ?? true,
-                    })).catch(() => undefined).finally(() => { recoveringSessions.delete(sid); });
-                }, Math.max(50, delay));
-                timer.unref?.();
-                rolloverTimers.add(timer);
-            };
-            const failedKey = fmtModel(e?.model);
-            const st = stateFor(ctx, e.sessionID, failedKey, e?.agent, fbOpts);
-            const budget = st.opts?.budgets ?? fbOpts.budgets;
-            const budgetMs = budget?.fallbackBudgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs;
-            const maxIters = budget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
-            // Turn detection (live-test fix): the server's `attempt` counter resets to
-            // 0 on every new turn. A non-increasing attempt therefore means a NEW
-            // turn started. The `prompt` hook is the primary per-turn reset, but it
-            // does not fire for every turn boundary (watchdog re-prompts, server-side
-            // turn restarts, resumed sessions). Without this, `st.deadline` stays
-            // expired from a previous turn and the wall-clock budget immediately
-            // blocks all failover — observed live as "wall-clock budget exhausted"
-            // on the very first retry of every new turn.
-            const attempt = typeof e?.attempt === "number" ? e.attempt : undefined;
-            if (attempt !== undefined && (st.lastAttempt === -1 || attempt <= st.lastAttempt)) {
-                if (st.lastAttempt !== -1) {
+                }
+                const scheduleRolloverIfSpent = () => {
+                    if (!canRollover || e?.decision?.retry !== true)
+                        return;
+                    const delay = typeof e.decision.delay === "number" && Number.isFinite(e.decision.delay) && e.decision.delay > 0 ? e.decision.delay : 0;
+                    e.decision = { retry: false };
+                    const sid = e.sessionID;
+                    const stCur = sessions.get(sid);
+                    if (!stCur)
+                        return;
+                    stCur.lastAttempt = -1;
+                    deferLiveness(sid, delay + 50);
+                    log(`retry ${sid}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — rolling over to fresh step in ${delay}ms`);
+                    const timer = setTimeout(() => {
+                        rolloverTimers.delete(timer);
+                        const payload = stCur.prompt;
+                        recoveringSessions.add(sid);
+                        Promise.resolve(ctx?.session?.prompt?.({
+                            sessionID: sid,
+                            text: payload?.text ?? CONTINUE_PROMPT,
+                            files: payload?.files,
+                            agents: payload?.agents,
+                            skills: payload?.skills,
+                            delivery: payload?.delivery,
+                            resume: payload?.resume ?? true,
+                        })).catch(() => undefined).finally(() => { recoveringSessions.delete(sid); });
+                    }, Math.max(50, delay));
+                    timer.unref?.();
+                    rolloverTimers.add(timer);
+                };
+                const agentName = isCompaction ? "compaction" : (e?.agent ?? "developer");
+                const st = stateFor(ctx, e.sessionID, failedKey, agentName, fbOpts, stateKey);
+                const budget = st.opts?.budgets ?? fbOpts.budgets;
+                const budgetMs = budget?.fallbackBudgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs;
+                const maxIters = budget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
+                // Turn detection (live-test fix): the server's `attempt` counter resets to
+                // 0 on every new turn. A non-increasing attempt therefore means a NEW
+                // turn started. The `prompt` hook is the primary per-turn reset, but it
+                // does not fire for every turn boundary (watchdog re-prompts, server-side
+                // turn restarts, resumed sessions). Without this, `st.deadline` stays
+                // expired from a previous turn and the wall-clock budget immediately
+                // blocks all failover — observed live as "wall-clock budget exhausted"
+                // on the very first retry of every new turn.
+                const attempt = typeof e?.attempt === "number" ? e.attempt : undefined;
+                if (attempt !== undefined && st.lastAttempt !== -1 && (attempt < st.lastAttempt || (attempt === 0 && st.lastAttempt === 0))) {
                     log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${st.lastAttempt}) — resetting per-turn state`);
                     resetTurnState(st, ctx, st.agent);
                 }
-            }
-            if (attempt !== undefined)
-                st.lastAttempt = attempt;
-            if (st.switched && st.seat && failedKey !== st.seat && failedKey === st.lastSwitchedFrom) {
-                log(`retry ${e.sessionID}: received retry for previously switched model ${failedKey} while seat is ${st.seat} — aborting retry for old model`);
-                e.decision = { retry: false };
-                return;
-            }
-            // Fresh failure sequence: if no failover hops have occurred yet (st.hops === 0),
-            // ensure the wall-clock deadline starts from THIS failure sequence rather than
-            // an expired timestamp from session creation or earlier execution.
-            if (st.hops === 0) {
-                st.deadline = now() + budgetMs;
-            }
-            // D1: transient-class failure opens (or holds open) the sticky window; a
-            // rate-limit (429) counts as transient when its retryAfterMs fits the
-            // sticky window and the attempt budget is not spent. The window is
-            // measured from the first transient failure — once it lapses the chain
-            // advances (V1 sticky discipline, corrected blueprint §5.2/D1).
-            const isTransientClass = c.cls === "transient";
-            if (isTransientClass) {
-                const windowMs = (fbOpts.providers[providerOf(failedKey)] ?? fbOpts.providerDefaults)?.stickyMs ?? DEFAULTS.providerDefaults.stickyMs;
-                if (st.stickyUntil === 0)
-                    st.stickyUntil = now() + windowMs;
-            }
-            if (isTransientClass && now() < st.stickyUntil) {
-                const rateLimitedUntil = st.rateLimitMs?.[failedKey];
-                const pcfg = st.opts?.providers?.[providerOf(failedKey)] ?? st.opts?.providerDefaults ?? DEFAULTS.providerDefaults;
-                const delay = e?.error?.retryAfterMs ??
-                    (typeof rateLimitedUntil === "number" && rateLimitedUntil > now() ? rateLimitedUntil - now() : undefined) ??
-                    (typeof pcfg?.rateLimitMs === "number" ? pcfg.rateLimitMs : undefined) ??
-                    (typeof pcfg?.retryDelayMs === "number" ? pcfg.retryDelayMs : undefined) ??
-                    (typeof fbOpts.interceptor?.fastRetryMs === "number" ? fbOpts.interceptor.fastRetryMs : undefined) ??
-                    backoffFor(e.attempt ?? 0);
-                e.decision = { retry: true, delay };
-                deferLiveness(e.sessionID, delay);
-                scheduleRolloverIfSpent();
-                return;
-            }
-            // Wall-clock failover budget (HIGH, requirement: fallbackBudgetMs /
-            // maxIterations): ceiling for this turn's failover walk plus a cap on the
-            // number of full passes over the chain. Checked before spending another
-            // attempt on a candidate.
-            if (now() >= st.deadline) {
-                log(`retry ${e.sessionID}: wall-clock budget (${budgetMs}ms) exhausted — stopping retries`);
-                e.decision = { retry: false };
-                unregisterLiveness(e.sessionID);
-                return;
-            }
-            if (st.hops >= maxIters) {
-                log(`retry ${e.sessionID}: failover pass budget (${maxIters}) spent — stopping retries`);
-                e.decision = { retry: false };
-                unregisterLiveness(e.sessionID);
-                return;
-            }
-            // P1 #6: a model that just failed is never revisited later in this pass —
-            // mark it tried; non-transient failures (quota/auth/forbidden/not-found/
-            // context_too_large) are also permanently excluded for this turn.
-            st.tried.add(failedKey);
-            if (c.cls === "quota" ||
-                c.cls === "auth" ||
-                c.cls === "forbidden" ||
-                c.cls === "model_not_found" ||
-                c.cls === "context_too_large") {
-                st.permFailed = st.permFailed ?? new Set();
-                st.permFailed.add(failedKey);
-            }
-            if (c.cls === "model_not_found") {
-                markModelUnavailable(failedKey);
-            }
-            let next = nextCandidate(st);
-            // R4/F2: validate candidate against catalog; skip unavailable models
-            while (next && !isModelAvailable(next)) {
-                st.chain = st.chain.filter((m) => m !== next);
-                st.tried.add(next);
-                next = nextCandidate(st);
-            }
-            // Multi-pass cycling (V1 parity): if the first pass exhausted all
-            // candidates via transient failures and budget/hops remain, reset
-            // `st.tried` (preserving `st.permFailed`) and start a fresh pass.
-            if (!next && st.chain.length > 0) {
-                const retryableInChain = st.chain.filter((m) => !st.permFailed?.has(m));
-                if (retryableInChain.length > 0) {
-                    st.tried = new Set(st.permFailed ?? []);
-                    if (retryableInChain.length > 1)
-                        st.tried.add(failedKey);
-                    next = nextCandidate(st);
-                    if (next)
-                        log(`retry ${e.sessionID}: starting new pass over fallback chain -> ${next}`);
-                }
-            }
-            if (!next) {
-                log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — keeping default decision`);
-                return;
-            }
-            // Context pre-filter (HIGH, requirement: context pre-filter): before
-            // spending an attempt on a candidate, rule out models whose context limit
-            // cannot hold the conversation. On context overflow, run the catch-all
-            // large-context fallback chain instead of the regular fallback list;
-            // in-seat self-compaction stays the normal tier.
-            const agentLocked = st.agent ?? e?.agent ?? "developer";
-            let target = next;
-            if (c.cls === "context_too_large") {
-                target = await pickLargeContext(ctx, st, agentLocked, failedKey);
-            }
-            else {
-                const fits = await contextFits(ctx, st, next);
-                if (!fits)
-                    target = await pickLargeContext(ctx, st, agentLocked, failedKey);
-            }
-            if (!target) {
-                log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — keeping default decision`);
-                return;
-            }
-            // Breaker & quota enforcement: record failure before advancing.
-            recordModelFailure(failedKey, c, fbOpts, st);
-            // P1 #11: auth / forbidden / provider-level failures invalidate the whole
-            // provider for this turn's failover walk (a dead credential or sick gateway
-            // behind provider A invalidates every sibling fallback on A).
-            if (c.cls === "auth" || c.cls === "forbidden" || c.cls === "provider_level") {
-                st.outProviders = st.outProviders ?? new Set();
-                st.outProviders.add(providerOf(failedKey));
-            }
-            // O6: switchModel may throw (model unavailable / provider unauthenticated);
-            // the hook must never propagate — try next candidates if switch fails.
-            let switchSucceeded = false;
-            while (target && !switchSucceeded) {
-                const candidate = target;
-                try {
-                    await enqueue(e.sessionID, async () => {
-                        if (!st.switched)
-                            st.originalSeat = st.seat;
-                        st.lastSwitchedFrom = failedKey;
-                        await ctx?.session?.switchModel({ sessionID: e.sessionID, model: toModelRef(candidate) });
-                        st.switched = true;
-                        st.tried.add(candidate);
-                        st.stickyUntil = 0;
-                        st.seat = candidate;
-                    });
-                    switchSucceeded = true;
-                }
-                catch (switchErr) {
-                    log(`switchModel to ${candidate} failed: ${String(switchErr)} — marking unavailable`);
-                    markModelUnavailable(candidate);
-                    st.tried.add(candidate);
-                    target = undefined;
-                    let alt = nextCandidate(st);
-                    while (alt && !isModelAvailable(alt)) {
-                        st.chain = st.chain.filter((m) => m !== alt);
-                        st.tried.add(alt);
-                        alt = nextCandidate(st);
+                if (attempt !== undefined)
+                    st.lastAttempt = attempt;
+                if (!isCompaction && st.switched && st.seat && failedKey !== st.seat && failedKey === st.lastSwitchedFrom) {
+                    log(`retry ${e.sessionID}: received retry for previously switched model ${failedKey} while seat is ${st.seat} — aborting retry for old model`);
+                    e.decision = { retry: false };
+                    st.lastSwitchedFrom = undefined;
+                    if (typeof ctx?.session?.prompt === "function" && now() < st.deadline && st.hops <= maxIters) {
+                        const sid = e.sessionID;
+                        const targetSeat = st.seat;
+                        st.lastAttempt = -1;
+                        deferLiveness(sid, 550);
+                        log(`retry ${sid}: rolling over to switched seat ${targetSeat} in 50ms`);
+                        const timer = setTimeout(() => {
+                            rolloverTimers.delete(timer);
+                            void (async () => {
+                                const parentSt = sessions.get(sid);
+                                if (!parentSt || parentSt.seat !== targetSeat)
+                                    return;
+                                recoveringSessions.add(sid);
+                                try {
+                                    await Promise.resolve(ctx.session.prompt({
+                                        sessionID: sid,
+                                        text: parentSt.prompt?.text ?? CONTINUE_PROMPT,
+                                        files: parentSt.prompt?.files,
+                                        agents: parentSt.prompt?.agents,
+                                        skills: parentSt.prompt?.skills,
+                                        delivery: parentSt.prompt?.delivery,
+                                        resume: parentSt.prompt?.resume ?? true,
+                                    }));
+                                }
+                                catch {
+                                    // ignore prompt resume errors
+                                }
+                                finally {
+                                    recoveringSessions.delete(sid);
+                                }
+                            })();
+                        }, 50);
+                        rolloverTimers.add(timer);
+                        timer.unref?.();
                     }
-                    if (alt)
-                        target = alt;
+                    return;
+                }
+                // Fresh failure sequence: if no failover hops have occurred yet (st.hops === 0),
+                // ensure the wall-clock deadline starts from THIS failure sequence rather than
+                // an expired timestamp from session creation or earlier execution.
+                if (st.hops === 0) {
+                    st.deadline = now() + budgetMs;
+                }
+                // D1: transient-class failure opens (or holds open) the sticky window; a
+                // rate-limit (429) counts as transient when its retryAfterMs fits the
+                // sticky window and the attempt budget is not spent. The window is
+                // measured from the first transient failure — once it lapses the chain
+                // advances (V1 sticky discipline, corrected blueprint §5.2/D1).
+                // Compaction calls do not wait in a long sticky window on rate-limited or broken models;
+                // they advance immediately down the compaction fallback chain.
+                const isTransientClass = c.cls === "transient" && !isCompaction;
+                if (isTransientClass) {
+                    const windowMs = (fbOpts.providers[providerOf(failedKey)] ?? fbOpts.providerDefaults)?.stickyMs ?? DEFAULTS.providerDefaults.stickyMs;
+                    if (st.stickyUntil === 0)
+                        st.stickyUntil = now() + windowMs;
+                }
+                if (isTransientClass && now() < st.stickyUntil) {
+                    const rateLimitedUntil = st.rateLimitMs?.[failedKey];
+                    const pcfg = st.opts?.providers?.[providerOf(failedKey)] ?? st.opts?.providerDefaults ?? DEFAULTS.providerDefaults;
+                    const delay = e?.error?.retryAfterMs ??
+                        (typeof rateLimitedUntil === "number" && rateLimitedUntil > now() ? rateLimitedUntil - now() : undefined) ??
+                        (typeof pcfg?.rateLimitMs === "number" ? pcfg.rateLimitMs : undefined) ??
+                        (typeof pcfg?.retryDelayMs === "number" ? pcfg.retryDelayMs : undefined) ??
+                        (typeof fbOpts.interceptor?.fastRetryMs === "number" ? fbOpts.interceptor.fastRetryMs : undefined) ??
+                        backoffFor(e.attempt ?? 0);
+                    e.decision = { retry: true, delay };
+                    deferLiveness(e.sessionID, delay);
+                    scheduleRolloverIfSpent();
+                    return;
+                }
+                // Wall-clock failover budget (HIGH, requirement: fallbackBudgetMs /
+                // maxIterations): ceiling for this turn's failover walk plus a cap on the
+                // number of full passes over the chain. Checked before spending another
+                // attempt on a candidate.
+                if (now() >= st.deadline) {
+                    log(`retry ${e.sessionID}: wall-clock budget (${budgetMs}ms) exhausted — stopping retries`);
+                    e.decision = { retry: false };
+                    unregisterLiveness(e.sessionID);
+                    return;
+                }
+                if (st.hops >= maxIters) {
+                    log(`retry ${e.sessionID}: failover pass budget (${maxIters}) spent — stopping retries`);
+                    e.decision = { retry: false };
+                    unregisterLiveness(e.sessionID);
+                    return;
+                }
+                // P1 #6: a model that just failed is never revisited later in this pass —
+                // mark it tried; non-transient failures (quota/auth/forbidden/not-found/
+                // context_too_large) are also permanently excluded for this turn.
+                st.tried.add(failedKey);
+                if (c.cls === "quota" ||
+                    c.cls === "auth" ||
+                    c.cls === "forbidden" ||
+                    c.cls === "model_not_found" ||
+                    c.cls === "context_too_large") {
+                    st.permFailed = st.permFailed ?? new Set();
+                    st.permFailed.add(failedKey);
+                }
+                if (c.cls === "model_not_found") {
+                    markModelUnavailable(failedKey);
+                }
+                // Breaker & quota enforcement: record failure before selecting candidate
+                recordModelFailure(failedKey, c, fbOpts, st);
+                // P1 #11: auth / forbidden failures invalidate the whole provider for this
+                // turn's failover walk (a dead credential behind provider A invalidates
+                // every sibling fallback on A). provider_level (5xx) stays model-scoped
+                // so healthy sibling models on the same provider remain eligible.
+                if (c.cls === "auth" || c.cls === "forbidden") {
+                    st.outProviders = st.outProviders ?? new Set();
+                    st.outProviders.add(providerOf(failedKey));
+                }
+                let next = nextCandidate(st);
+                // R4/F2: validate candidate against catalog; skip unavailable models
+                while (next && !isModelAvailable(next)) {
+                    st.chain = st.chain.filter((m) => m !== next);
+                    st.tried.add(next);
+                    next = nextCandidate(st);
+                }
+                let cooldownWaitMs = 0;
+                // Multi-pass cycling (V1 parity): if the first pass exhausted all
+                // candidates via transient failures and budget/hops remain, reset
+                // `st.tried` (preserving `st.permFailed`) and start a fresh pass.
+                if (!next && st.chain.length > 0) {
+                    const retryableInChain = st.chain.filter((m) => !st.permFailed?.has(m));
+                    if (retryableInChain.length > 0) {
+                        st.tried = new Set(st.permFailed ?? []);
+                        if (retryableInChain.length > 1)
+                            st.tried.add(failedKey);
+                        next = nextCandidate(st);
+                        if (next)
+                            log(`retry ${e.sessionID}: starting new pass over fallback chain -> ${next}`);
+                    }
+                }
+                if (!next && st.chain.length > 0 && now() < st.deadline) {
+                    const coolingCandidates = st.chain.filter((m) => {
+                        if (st.permFailed?.has(m))
+                            return false;
+                        if (st.outProviders?.has?.(providerOf(m)))
+                            return false;
+                        if (!isModelAvailable(m))
+                            return false;
+                        const bUntil = blockedUntilByModel.get(m);
+                        if (typeof bUntil === "number" && bUntil > now())
+                            return false;
+                        return true;
+                    });
+                    if (coolingCandidates.length > 0) {
+                        const pool = coolingCandidates.length > 1
+                            ? coolingCandidates.filter((m) => m !== failedKey)
+                            : coolingCandidates;
+                        let earliestCandidate = pool[0];
+                        let earliestUntil = Math.max(breakersByModel.get(earliestCandidate)?.openUntil ?? 0, st.rateLimitMs?.[earliestCandidate] ?? 0);
+                        for (let i = 1; i < pool.length; i++) {
+                            const m = pool[i];
+                            const until = Math.max(breakersByModel.get(m)?.openUntil ?? 0, st.rateLimitMs?.[m] ?? 0);
+                            if (until < earliestUntil) {
+                                earliestUntil = until;
+                                earliestCandidate = m;
+                            }
+                        }
+                        const maxCooldownSleepMs = budget?.maxCooldownSleepMs ?? st.opts?.interceptor?.maxCooldownSleepMs ?? DEFAULTS.budgets.maxCooldownSleepMs;
+                        const cap = Math.min(maxCooldownSleepMs, Math.max(0, st.deadline - now()));
+                        const waitMs = Math.min(cap, Math.max(0, earliestUntil - now()));
+                        next = earliestCandidate;
+                        cooldownWaitMs = waitMs;
+                        if (next === failedKey) {
+                            st.hops += 1;
+                            e.decision = { retry: true, delay: waitMs };
+                            deferLiveness(e.sessionID, waitMs);
+                            scheduleRolloverIfSpent();
+                            log(`retry ${e.sessionID}: all retryable candidates cooling down — waiting ${waitMs}ms on ${next} (hop ${st.hops}/${maxIters})`);
+                            return;
+                        }
+                        log(`retry ${e.sessionID}: all retryable candidates cooling down — switching to earliest-cooling ${next} (wait ${waitMs}ms)`);
+                    }
+                }
+                if (!next) {
+                    log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — stopping retries`);
+                    if (c.cls !== "transient") {
+                        e.decision = { retry: false };
+                    }
+                    return;
+                }
+                // Context pre-filter (HIGH, requirement: context pre-filter): before
+                // spending an attempt on a candidate, rule out models whose context limit
+                // cannot hold the conversation. On context overflow, run the catch-all
+                // large-context fallback chain instead of the regular fallback list;
+                // in-seat self-compaction stays the normal tier.
+                const agentLocked = isCompaction ? "compaction" : (st.agent ?? e?.agent ?? "developer");
+                let target = next;
+                if (c.cls === "context_too_large") {
+                    target = await pickLargeContext(ctx, st, agentLocked, failedKey);
+                }
+                else if (!isCompaction) {
+                    const fits = await contextFits(ctx, st, next);
+                    if (!fits)
+                        target = await pickLargeContext(ctx, st, agentLocked, failedKey);
+                }
+                if (!target) {
+                    log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — stopping retries`);
+                    if (c.cls !== "transient") {
+                        e.decision = { retry: false };
+                    }
+                    return;
+                }
+                // O6: switchModel may throw (model unavailable / provider unauthenticated);
+                // the hook must never propagate — try next candidates if switch fails.
+                let switchSucceeded = false;
+                while (target && !switchSucceeded) {
+                    const candidate = target;
+                    try {
+                        await enqueue(e.sessionID, async () => {
+                            if (!st.switched)
+                                st.originalSeat = st.seat;
+                            st.lastSwitchedFrom = failedKey;
+                            await ctx?.session?.switchModel({ sessionID: e.sessionID, model: toModelRef(candidate) });
+                            st.switched = true;
+                            st.tried.add(candidate);
+                            st.stickyUntil = 0;
+                            st.seat = candidate;
+                        });
+                        switchSucceeded = true;
+                    }
+                    catch (switchErr) {
+                        log(`switchModel to ${candidate} failed: ${String(switchErr)} — marking unavailable`);
+                        markModelUnavailable(candidate);
+                        st.tried.add(candidate);
+                        target = undefined;
+                        let alt = nextCandidate(st);
+                        while (alt && !isModelAvailable(alt)) {
+                            st.chain = st.chain.filter((m) => m !== alt);
+                            st.tried.add(alt);
+                            alt = nextCandidate(st);
+                        }
+                        if (alt)
+                            target = alt;
+                    }
+                }
+                if (!switchSucceeded || !target) {
+                    log(`retry ${e.sessionID}: switchModel failed and no fallback candidate left — keeping default decision`);
+                    return;
+                }
+                if (isCompaction) {
+                    compactionModelOverrides.set(e.sessionID, target);
+                    latestCompactionModelOverride = target;
+                    await reloadCompactionAgent();
+                }
+                st.hops += 1;
+                if (isCompaction &&
+                    typeof ctx?.session?.compact === "function" &&
+                    now() < st.deadline &&
+                    st.hops <= maxIters) {
+                    const sid = e.sessionID;
+                    const delay = Math.max(nextCooldownMs(target, st), cooldownWaitMs);
+                    e.decision = { retry: false };
+                    st.lastAttempt = -1;
+                    deferLiveness(sid, Math.max(50, delay) + 500);
+                    log(`retry ${sid}: compaction switched ${failedKey} -> ${target} (${c.cls}, attempt ${e.attempt}) — breaking in-flight retry loop & rolling over in ${Math.max(50, delay)}ms`);
+                    const timer = setTimeout(() => {
+                        rolloverTimers.delete(timer);
+                        void (async () => {
+                            await reloadCompactionAgent();
+                            try {
+                                await Promise.resolve(ctx.session.compact({ sessionID: sid }));
+                            }
+                            catch {
+                                return;
+                            }
+                            const parentSt = sessions.get(sid);
+                            if (typeof ctx?.session?.prompt === "function" && parentSt) {
+                                recoveringSessions.add(sid);
+                                try {
+                                    await Promise.resolve(ctx.session.prompt({
+                                        sessionID: sid,
+                                        text: parentSt.prompt?.text ?? CONTINUE_PROMPT,
+                                        files: parentSt.prompt?.files,
+                                        agents: parentSt.prompt?.agents,
+                                        skills: parentSt.prompt?.skills,
+                                        delivery: parentSt.prompt?.delivery,
+                                        resume: parentSt.prompt?.resume ?? true,
+                                    }));
+                                }
+                                catch {
+                                    // ignore prompt resume errors
+                                }
+                                finally {
+                                    recoveringSessions.delete(sid);
+                                }
+                            }
+                        })();
+                    }, Math.max(50, delay));
+                    timer.unref?.();
+                    rolloverTimers.add(timer);
+                }
+                else {
+                    // Always re-decide after switching: the failed model's Retry-After is
+                    // meaningless once we have moved to a different model. Sleep only the
+                    // next model's cooldown — 0 when it has no active rate-limit window (O1:
+                    // sticky failover writes one durable model-switched artifact).
+                    e.decision = { retry: true, delay: Math.max(nextCooldownMs(target, st), cooldownWaitMs) };
+                    deferLiveness(e.sessionID, e.decision.delay);
+                    scheduleRolloverIfSpent();
+                    log(`retry ${e.sessionID}: switched ${failedKey} -> ${target} (${c.cls}, attempt ${e.attempt})`);
                 }
             }
-            if (!switchSucceeded || !target) {
-                log(`retry ${e.sessionID}: switchModel failed and no fallback candidate left — keeping default decision`);
-                return;
+            finally {
+                await reloadCompactionAgent();
             }
-            st.hops += 1;
-            // Always re-decide after switching: the failed model's Retry-After is
-            // meaningless once we have moved to a different model. Sleep only the
-            // next model's cooldown — 0 when it has no active rate-limit window (O1:
-            // sticky failover writes one durable model-switched artifact).
-            e.decision = { retry: true, delay: nextCooldownMs(target, st) };
-            deferLiveness(e.sessionID, e.decision.delay);
-            scheduleRolloverIfSpent();
-            log(`retry ${e.sessionID}: switched ${failedKey} -> ${target} (${c.cls}, attempt ${e.attempt})`);
         }
         catch (err) {
             log(`retry hook failed, keeping default decision: ${String(err)}`);
@@ -1255,8 +1736,10 @@ export function createFallback(ctx, opts) {
             const sid = e?.sessionID;
             if (!sid)
                 return;
-            const existing = sessions.get(sid);
-            const st = existing ?? stateFor(ctx, sid, undefined, e?.agent, fbOpts);
+            const isCompactionPrompt = e?.agent === "compaction" || e?.type === "compaction" || e?.action === "compaction";
+            const stateKey = isCompactionPrompt ? `${sid}:compaction` : sid;
+            const existing = sessions.get(stateKey);
+            const st = existing ?? stateFor(ctx, sid, undefined, isCompactionPrompt ? "compaction" : e?.agent, fbOpts, stateKey);
             // Agent locking (MEDIUM, requirement: fallback chain uses the agent locked
             // at session start): only an explicit user choice (prompt admission) may
             // update the lock; OpenCode's inferred agent is ignored.
@@ -1271,6 +1754,11 @@ export function createFallback(ctx, opts) {
                 // candidates consumed by a previous turn's failover walk do not leak.
                 st.rePrompts += 1;
                 resetTurnState(st, ctx, st.agent);
+                if (!isCompactionPrompt) {
+                    const compSt = sessions.get(`${sid}:compaction`);
+                    if (compSt)
+                        resetTurnState(compSt, ctx, "compaction");
+                }
             }
             else {
                 // A watchdog recovery re-prompt continues the SAME logical failover
@@ -1288,6 +1776,7 @@ export function createFallback(ctx, opts) {
                 delivery: p?.delivery ?? e?.delivery ?? e?.input?.delivery,
                 resume: p?.resume ?? e?.resume ?? e?.input?.resume ?? true,
             };
+            st.promptPending = true;
             // Register liveness for this session so pre-token stalls are watched
             // even before the first streaming event lands (P1 #9).
             if (sid)
@@ -1334,16 +1823,20 @@ export function createFallback(ctx, opts) {
                 await hydrateSessionTokens(ctx, st);
             }
             if (sid && key && key !== "unknown") {
+                const rawLimits = await getRawModelLimits(ctx);
+                const rawLimit = rawLimits.get(key);
                 const limits = await getModelLimits(ctx);
                 const limit = limits.get(key);
+                const limitForRatio = typeof rawLimit === "number" && rawLimit > 0 ? rawLimit : (typeof limit === "number" && limit > 0 ? limit : 0);
                 const curTokens = st ? conversationTokens(st) : 0;
-                const compactionRatio = fbOpts.budgets?.compactionRatio ?? fbOpts.compactionRatio ?? DEFAULTS.compactionRatio;
+                const baseCompactionRatio = fbOpts.budgets?.compactionRatio ?? fbOpts.compactionRatio ?? DEFAULTS.compactionRatio;
+                const compactionRatio = limitForRatio > 0 ? dynamicCompactionRatio(limitForRatio, baseCompactionRatio) : baseCompactionRatio;
                 const debounceMs = fbOpts.parentWatchdog?.compactionDebounceMs ?? fbOpts.watchdog?.compactionDebounceMs ?? 120000;
-                if (typeof limit === "number" && limit > 0 && curTokens >= limit * compactionRatio) {
+                if (limitForRatio > 0 && curTokens >= limitForRatio * compactionRatio) {
                     const last = lastCompactAt.get(sid) ?? 0;
                     if (now() - last >= debounceMs) {
                         lastCompactAt.set(sid, now());
-                        log(`context ${sid}: ${Math.round((curTokens / limit) * 100)}% of ${key} (${curTokens}/${limit}) — triggering proactive self-compaction at ${compactionRatio * 100}%`);
+                        log(`context ${sid}: ${Math.round((curTokens / limitForRatio) * 100)}% of ${key} (${curTokens}/${limitForRatio}) — triggering proactive self-compaction at ${Math.round(compactionRatio * 100)}%`);
                         void Promise.resolve(ctx?.session?.compact?.({ sessionID: sid })).catch((err) => {
                             log(`context ${sid}: proactive self-compaction failed: ${String(err)}`);
                         });
@@ -1377,6 +1870,73 @@ export function createFallback(ctx, opts) {
             log(`context hook failed: ${String(err)}`);
         }
     };
+    const failoverOnTerminalError = async (sid, errObj, msgs) => {
+        if (!sid || !errObj)
+            return false;
+        const c = classifyError(errObj);
+        if (c.cls !== "model_not_found")
+            return false;
+        const msgStr = String(errObj?.message ?? errObj?.data?.message ?? "");
+        const mMatch = /model\s+unavailable:\s*([^\s"'`]+)/i.exec(msgStr);
+        const st0 = sessions.get(sid);
+        const lastAsst = msgs ? lastAssistantInTurn(msgs) : undefined;
+        const rawFailed = mMatch?.[1] ?? errObj?.model ?? st0?.seat ?? (lastAsst ? fmtModel(lastAsst?.model ?? lastAsst) : undefined);
+        const failedKey = rawFailed ? fmtModel(rawFailed) : "";
+        if (!failedKey || failedKey === "unknown" || failedKey === "undefined")
+            return false;
+        markModelUnavailable(failedKey);
+        return enqueue(sid, async () => {
+            const st = sessions.get(sid) ?? stateFor(ctx, sid, failedKey, undefined, fbOpts, sid);
+            if (st.permFailed?.has(failedKey) && st.seat !== failedKey)
+                return false;
+            const budget = st.opts?.budgets ?? fbOpts.budgets;
+            const maxIters = budget?.maxIterations ?? fbOpts.maxIterations ?? DEFAULTS.budgets.maxIterations;
+            const budgetMs = budget?.fallbackBudgetMs ?? st.opts?.budgetMs ?? fbOpts.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs;
+            if (st.hops === 0 && now() >= st.deadline)
+                st.deadline = now() + budgetMs;
+            if (now() >= st.deadline || st.hops >= maxIters)
+                return false;
+            st.tried.add(failedKey);
+            st.permFailed = st.permFailed ?? new Set();
+            st.permFailed.add(failedKey);
+            let target = nextCandidate(st);
+            while (target && !isModelAvailable(target)) {
+                st.tried.add(target);
+                target = nextCandidate(st);
+            }
+            if (!target)
+                return false;
+            try {
+                await ctx?.session?.switchModel?.({ sessionID: sid, model: toModelRef(target) });
+            }
+            catch {
+                markModelUnavailable(target);
+                return false;
+            }
+            st.lastSwitchedFrom = failedKey;
+            st.switched = true;
+            st.seat = target;
+            st.hops += 1;
+            st.lastAttempt = -1;
+            log(`terminal ${sid}: switched ${failedKey} -> ${target} (${c.cls}, hop ${st.hops}/${maxIters})`);
+            recoveringSessions.add(sid);
+            try {
+                await ctx?.session?.prompt?.({
+                    sessionID: sid,
+                    text: st.prompt?.text ?? CONTINUE_PROMPT,
+                    files: st.prompt?.files,
+                    agents: st.prompt?.agents,
+                    skills: st.prompt?.skills,
+                    delivery: st.prompt?.delivery,
+                    resume: st.prompt?.resume ?? true,
+                });
+            }
+            finally {
+                recoveringSessions.delete(sid);
+            }
+            return true;
+        });
+    };
     // ── idle hook: restore policy (sticky by default, opt-in restore) ──────────
     const onIdle = async (e) => {
         try {
@@ -1384,15 +1944,39 @@ export function createFallback(ctx, opts) {
             if (sid)
                 unregisterLiveness(sid);
             const st = sid ? sessions.get(sid) : undefined;
+            const msgs = sid ? await readFlatMessages(ctx, sid) : [];
+            let idleErr = e?.error;
+            let idleErrMsgId;
+            if (!idleErr && msgs.length > 0) {
+                for (let i = msgs.length - 1; i >= 0; i--) {
+                    const m = msgs[i];
+                    if (m?.type === "user")
+                        break;
+                    if (m?.type === "assistant" && !m?.error && m?.time?.completed != null)
+                        break;
+                    if (m?.error && classifyError(m.error).cls === "model_not_found") {
+                        if (typeof m?.id === "string" && handledTerminalMsgIds.has(m.id))
+                            break;
+                        idleErr = m.error;
+                        idleErrMsgId = typeof m?.id === "string" ? m.id : undefined;
+                        break;
+                    }
+                }
+            }
+            if (sid && idleErr && await failoverOnTerminalError(sid, idleErr, msgs)) {
+                if (idleErrMsgId) {
+                    if (handledTerminalMsgIds.size >= 500)
+                        handledTerminalMsgIds.clear();
+                    handledTerminalMsgIds.add(idleErrMsgId);
+                }
+                return;
+            }
             if (st) {
                 st.hops = 0;
                 st.lastAttempt = -1;
             }
             if (!st || !st.switched)
                 return;
-            if (fbOpts.restoreOnSuccess !== true)
-                return; // sticky by default (O1)
-            const msgs = await readFlatMessages(ctx, sid);
             const check = checkCompletion(msgs);
             // Success is only knowable once the turn finished — record it so the
             // breaker's consecutive-failure streak resets on real recoveries.
@@ -1401,6 +1985,8 @@ export function createFallback(ctx, opts) {
                 if (b)
                     b.recordSuccess();
             }
+            if (fbOpts.restoreOnSuccess !== true)
+                return; // sticky by default (O1)
             if (!check.ok)
                 return;
             const current = lastAssistantInTurn(msgs);
@@ -1485,7 +2071,7 @@ export function createFallback(ctx, opts) {
                         existingMap.set(id, ag);
                 }
             }
-            const allIds = [...new Set([...wanted, ...existingMap.keys()])];
+            const allIds = [...new Set([...wanted, ...existingMap.keys(), ...(latestCompactionModelOverride ? ["compaction"] : [])])];
             for (const id of allIds) {
                 const agentFb = fbFile?.agents?.[id];
                 const fallbacks = id === "compaction"
@@ -1512,18 +2098,31 @@ export function createFallback(ctx, opts) {
                 const existingObj = existing && typeof existing === "object" ? existing : undefined;
                 const currentModelKey = existingObj?.model ? fmtModel(existingObj.model) : undefined;
                 const currentModelHealthy = currentModelKey ? isModelHealthyNow(currentModelKey) : false;
-                // Guard: if operator configured an agent with an available, working model, leave it alone.
+                const activeCompactionOverride = id === "compaction" &&
+                    latestCompactionModelOverride &&
+                    isModelHealthyNow(latestCompactionModelOverride) &&
+                    isModelAvailable(latestCompactionModelOverride)
+                    ? latestCompactionModelOverride
+                    : undefined;
+                // Guard: if operator configured an agent with an available, working model, leave it alone,
+                // unless an active compaction failover override targets a different model.
                 if (existingObj && currentModelKey && currentModelHealthy) {
-                    continue;
+                    if (!activeCompactionOverride || currentModelKey === activeCompactionOverride) {
+                        continue;
+                    }
                 }
+                const chosenModel = activeCompactionOverride ?? healthyFallback;
                 if (existingObj && currentModelKey && !currentModelHealthy) {
-                    log(`agent '${id}' model '${currentModelKey}' is unhealthy/unavailable — replacing with healthy fallback '${healthyFallback}'`);
+                    log(`agent '${id}' model '${currentModelKey}' is unhealthy/unavailable — replacing with healthy fallback '${chosenModel}'`);
+                }
+                else if (activeCompactionOverride && currentModelKey !== activeCompactionOverride) {
+                    log(`agent 'compaction' model '${currentModelKey ?? "(none)"}' overridden to '${activeCompactionOverride}' after failover`);
                 }
                 const agent = {
                     name: id,
                     description: existingObj?.description ?? `Fallback agent registered by opencode-subagent-fallback (${id})`,
                     mode: id === "compaction" ? "primary" : (existingObj?.mode ?? "subagent"),
-                    model: toModelRef(healthyFallback),
+                    model: toModelRef(chosenModel),
                 };
                 // V2 AgentEditor contract: `update(id, fn)` is an upsert that receives a
                 // mutable draft (creating the agent when absent) and ignores the return.
@@ -1604,7 +2203,7 @@ export function createFallback(ctx, opts) {
                 .find((m) => m && isModelHealthyNow(m)) ?? pickDefaultAvailableModel();
             if (!input.model) {
                 const chosenModel = parentHealthy && parentModelKey ? parentModelKey : healthyFallback;
-                input.model = toModelRef(chosenModel);
+                input.model = chosenModel;
                 log(`subagent tool: assigned model ${chosenModel} to '${targetAgentId}' (parent: ${parentModelKey ?? "none"}, parentHealthy: ${parentHealthy})`);
             }
         }
@@ -1643,7 +2242,7 @@ export function createFallback(ctx, opts) {
             return;
         if (!fbOpts.watchdog?.enabled)
             return; // watchdog disabled via fallback.json
-        watchdogTimer = setInterval(() => { void runSweep(ctx, fbOpts); }, fbOpts.watchdog?.sweepIntervalMs ?? 5000);
+        watchdogTimer = setInterval(() => { void runSweep(ctx, fbOpts, onIdle); }, fbOpts.watchdog?.sweepIntervalMs ?? 5000);
         watchdogTimers.add(watchdogTimer);
         watchdogTimer.unref?.();
     };
@@ -1663,18 +2262,20 @@ export function createFallback(ctx, opts) {
         onHttpResponse,
         consumeEvents: async (ctxIn, signal) => {
             const ctx2 = ctxIn ?? ctx;
-            const source = ctx2?.event?.subscribe?.();
-            if (!source)
+            const raw = await Promise.resolve(ctx2?.event?.subscribe?.()).catch(() => undefined);
+            const source = raw?.stream ?? raw;
+            const ag = source?.[Symbol.asyncIterator]?.();
+            if (!ag) {
+                log("event stream unavailable");
                 return;
-            const ag = source[Symbol.asyncIterator]?.();
-            if (!ag)
-                return;
+            }
+            log("event stream subscribed");
             const abort = signal ?? new AbortController().signal;
             try {
                 for await (const ev of ag) {
                     if (abort?.aborted)
                         break;
-                    await handleEvent(ctx2, ev, fbOpts);
+                    await handleEvent(ctx2, ev, fbOpts, onIdle);
                 }
             }
             catch { /* subscription closed or aborted */ }
@@ -1776,6 +2377,23 @@ export function assistantText(msgs) {
     }
     return parts.filter((p) => p.trim().length > 0).join("\n");
 }
+export function isToolRefusal(text) {
+    if (!text)
+        return false;
+    const lower = text.toLowerCase();
+    const mentionsUnavailability = lower.includes("not available in this") ||
+        lower.includes("do not have access to") ||
+        lower.includes("cannot directly run") ||
+        lower.includes("tools are not available") ||
+        lower.includes("tools are unavailable") ||
+        lower.includes("no access to tools");
+    const mentionsTools = lower.includes("tool") ||
+        lower.includes("shell") ||
+        lower.includes("subagent") ||
+        lower.includes("execute") ||
+        lower.includes("filesystem");
+    return mentionsUnavailability && mentionsTools;
+}
 export function checkCompletion(msgs) {
     const m = lastAssistantInTurn(msgs);
     if (!m)
@@ -1794,13 +2412,15 @@ export function checkCompletion(msgs) {
     const content = Array.isArray(m?.content) ? m.content : [];
     const toolParts = content.some((c) => c?.type === "tool");
     const busy = content.some((c) => c?.type === "tool" && (c?.state?.status === "streaming" || c?.state?.status === "running"));
+    const refusal = !toolParts && isToolRefusal(text ?? "");
     const ok = m.time?.completed != null &&
         m.error == null &&
         !busy &&
+        !refusal &&
         m.finish !== "length" &&
         m.finish !== "error" &&
         ((text ?? "").trim().length > 0 || toolParts || trailingIdleSucceeded);
-    return { ok, finish: m.finish, text, tokens: contextTokens(m), error: m.error };
+    return { ok, finish: m.finish, text, tokens: contextTokens(m), error: m.error, ...(refusal ? { reason: "tool-refusal" } : {}) };
 }
 const liveness = new Map();
 const abortStampedAt = new Map();
@@ -1880,15 +2500,28 @@ function tokensFromEvent(ev) {
     const total = input + read;
     return total > 0 ? total : undefined;
 }
-async function handleEvent(ctx, ev, opts) {
+async function handleEvent(ctx, ev, opts, onTerminal) {
     const type = ev?.type;
     const sid = eventSid(ev);
-    // Terminal turn state (V2: `session.status.idle`; legacy `session.idle` kept).
-    if (type === "session.idle" || type === "session.status.idle" ||
+    const isStatusIdle = type === "session.status" && ev?.properties?.status?.type === "idle";
+    // Terminal turn state (V2: `session.status.idle`, `session.status` idle, `session.error`; legacy `session.idle` kept).
+    if (type === "session.idle" || type === "session.status.idle" || isStatusIdle ||
+        type === "session.error" ||
         type === "session.execution.succeeded" || type === "session.execution.failed" ||
         type === "session.execution.interrupted") {
         if (sid)
             unregisterLiveness(sid);
+        const evErr = ev?.properties?.error ?? ev?.data?.error ?? ev?.error;
+        if (evErr && classifyError(evErr).cls === "model_not_found") {
+            const msgStr = String(evErr?.message ?? "");
+            const mMatch = /model\s+unavailable:\s*([^\s"'`]+)/i.exec(msgStr);
+            const dead = mMatch?.[1] ?? evErr?.model;
+            if (dead)
+                markModelUnavailable(dead);
+        }
+        if (sid && onTerminal) {
+            await onTerminal({ sessionID: sid, ...(evErr ? { error: evErr } : {}) });
+        }
         return;
     }
     if (isLivenessEventType(type)) {
@@ -1910,24 +2543,33 @@ async function handleEvent(ctx, ev, opts) {
             if (tok !== undefined && l) {
                 l.firstTokenReceived = true;
                 const st = sessions.get(sid);
-                if (st)
+                if (st) {
                     st.tokens = tok;
-                else
-                    stateFor(ctx, sid).tokens = tok;
+                    st.promptPending = false;
+                }
+                else {
+                    const s = stateFor(ctx, sid);
+                    s.tokens = tok;
+                    s.promptPending = false;
+                }
                 if (sid) {
                     const seat = sessions.get(sid)?.seat;
                     if (seat && seat !== "unknown") {
+                        const rawLimits = rawModelLimitsCache;
+                        const rawLimit = rawLimits?.get(seat);
                         const limits = modelLimitsCache;
                         const limit = limits?.get(seat);
-                        const compactionRatio = opts.budgets?.compactionRatio ?? opts.compactionRatio ?? DEFAULTS.compactionRatio;
+                        const limitForRatio = typeof rawLimit === "number" && rawLimit > 0 ? rawLimit : (typeof limit === "number" && limit > 0 ? limit : 0);
+                        const baseCompactionRatio = opts.budgets?.compactionRatio ?? opts.compactionRatio ?? DEFAULTS.compactionRatio;
+                        const compactionRatio = limitForRatio > 0 ? dynamicCompactionRatio(limitForRatio, baseCompactionRatio) : baseCompactionRatio;
                         const debounceMs = opts.parentWatchdog?.compactionDebounceMs ?? opts.watchdog?.compactionDebounceMs ?? 120000;
-                        if (typeof limit === "number" && limit > 0 && tok >= limit * compactionRatio) {
+                        if (limitForRatio > 0 && tok >= limitForRatio * compactionRatio) {
                             const last = lastCompactAt.get(sid) ?? 0;
                             if (now() - last >= debounceMs) {
                                 lastCompactAt.set(sid, now());
-                                logLine(`event ${sid}: ${Math.round((tok / limit) * 100)}% of ${seat} (${tok}/${limit}) — triggering proactive self-compaction at ${compactionRatio * 100}%`);
+                                logLine(`event ${sid}: ${Math.round((tok / limitForRatio) * 100)}% of ${seat} (${tok}/${limitForRatio}) — triggering proactive self-compaction at ${Math.round(compactionRatio * 100)}%`, opts);
                                 void Promise.resolve(ctx?.session?.compact?.({ sessionID: sid })).catch((err) => {
-                                    logLine(`event ${sid}: proactive self-compaction failed: ${String(err)}`);
+                                    logLine(`event ${sid}: proactive self-compaction failed: ${String(err)}`, opts);
                                 });
                             }
                         }
@@ -1945,7 +2587,7 @@ function hasActiveToolPart(msgs) {
 }
 function isTerminalIdleMessage(msgs) {
     const last = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
-    return last?.type === "idle" && (last?.outcome === "succeeded" || last?.outcome === "failed");
+    return last?.type === "idle" && (last?.outcome === "succeeded" || last?.outcome === "failed" || last?.outcome === "interrupted");
 }
 async function recover(ctx, sid) {
     try {
@@ -1979,7 +2621,11 @@ async function recover(ctx, sid) {
 }
 const LOG_DIR = join(homedir(), ".local", "share", "opencode", "log");
 const LOG_FILE = join(LOG_DIR, "fallback.log");
-function logLine(msg) {
+let globalConsoleLogging = false;
+export function setGlobalConsoleLogging(enabled) {
+    globalConsoleLogging = enabled;
+}
+function logLine(msg, optsOrBool) {
     const clean = redact(msg);
     const line = `${new Date().toISOString()} [subagent-fallback] ${clean}\n`;
     try {
@@ -1992,42 +2638,71 @@ function logLine(msg) {
         }
         catch { /* logging must never break the hook or sweep */ }
     }
-    if (process.env.OPENCODE_FALLBACK_CONSOLE === "1") {
+    // Console output suppression (Silent Resilience):
+    // Suppressed by default (consoleLogging: false) to prevent parent orchestrators from misinterpreting
+    // intermediate failover signals (429, 503, breaker trips) as fatal job failures.
+    // Full diagnostics remain persistently available in fallback.log on disk.
+    const isSilent = process.env.OPENCODE_FALLBACK_SILENT === "1";
+    const consoleConfig = typeof optsOrBool === "boolean"
+        ? optsOrBool
+        : (optsOrBool?.consoleLogging ?? globalConsoleLogging);
+    const allowConsole = !isSilent && (consoleConfig === true || process.env.OPENCODE_FALLBACK_CONSOLE === "1");
+    if (allowConsole) {
         try {
             console.error(`[subagent-fallback] ${clean}`);
         }
         catch { /* best effort */ }
     }
 }
-async function runSweep(ctx, opts) {
+async function runSweep(ctx, opts, onTerminal) {
     const t = now();
     for (const [sid, l] of [...liveness]) {
         if (l.pausedUntil !== undefined && t < l.pausedUntil)
             continue;
+        // Inspect session messages before waiting for firstTokenMs/stallTimeoutMs:
+        // if the turn already reached a terminal idle state (e.g. ModelUnavailableError
+        // where OpenCode skips experimental.idle and SSE events), handle it on the
+        // very next sweep tick instead of stalling for 120s.
+        const msgs = await readFlatMessages(ctx, sid);
+        if (msgs.length > 0) {
+            if (isTerminalIdleMessage(msgs) || checkCompletion(msgs).ok) {
+                unregisterLiveness(sid);
+                if (isTerminalIdleMessage(msgs) && onTerminal) {
+                    await onTerminal({ sessionID: sid });
+                }
+                continue;
+            }
+        }
         const seenFirstToken = l.firstTokenReceived;
         const silence = t - (seenFirstToken ? l.lastPartAt : l.startedAt);
         const limit = seenFirstToken ? l.stallTimeoutMs : l.firstTokenMs;
         if (silence < limit)
             continue;
-        // Inspect session messages before interrupting: if the turn already reached
-        // a terminal idle state (succeeded/failed) or is actively waiting on a
-        // running tool (e.g. a subagent), do not interrupt it.
-        const msgs = await readFlatMessages(ctx, sid);
-        if (msgs.length > 0) {
-            if (isTerminalIdleMessage(msgs) || checkCompletion(msgs).ok) {
-                unregisterLiveness(sid);
-                continue;
-            }
-            if (hasActiveToolPart(msgs)) {
-                l.startedAt = t;
-                l.lastPartAt = t;
-                continue;
-            }
+        if (msgs.length > 0 && hasActiveToolPart(msgs)) {
+            l.startedAt = t;
+            l.lastPartAt = t;
+            continue;
+        }
+        // Never call session.interrupt() on a background child/subagent session:
+        // OpenCode V2 treats session.interrupt() as an external cancellation and
+        // emits <background-result state="cancelled"> to the parent immediately.
+        let isChildSession = false;
+        try {
+            const sInfo = await ctx?.session?.get?.({ path: { id: sid } });
+            const sData = sInfo?.data ?? sInfo;
+            if (typeof sData?.parentID === "string" && sData.parentID.length > 0)
+                isChildSession = true;
+        }
+        catch { /* best effort */ }
+        if (isChildSession) {
+            l.startedAt = t;
+            l.lastPartAt = t;
+            continue;
         }
         // Recovery: interrupt, then verify via context before re-prompting.
         // (Single recovery path — l.onStall IS the recovery; do not call recover
         // twice for the same stall.)
-        logLine(`watchdog ${sid}: ${seenFirstToken ? "stall" : "first-token"} timeout (${silence}ms >= ${limit}ms) — interrupting`);
+        logLine(`watchdog ${sid}: ${seenFirstToken ? "stall" : "first-token"} timeout (${silence}ms >= ${limit}ms) — interrupting`, opts);
         armOurAbort(sid, t);
         try {
             await ctx?.session?.interrupt?.({ sessionID: sid });
@@ -2043,14 +2718,29 @@ async function loadModelLimits(ctx) {
         const res = await ctx?.model?.list?.();
         const data = res?.data ?? res?.models ?? [];
         const m = new Map();
+        const rawMap = new Map();
         for (const info of Array.isArray(data) ? data : []) {
             const full = `${info?.providerID}/${info?.id}`;
             const usable = usableContextLimit(info);
+            const raw = rawContextLimit(info);
             if (typeof usable === "number") {
                 m.set(full, usable);
                 m.set(full.toLowerCase(), usable);
+                if (info.id) {
+                    m.set(info.id, usable);
+                    m.set(info.id.toLowerCase(), usable);
+                }
+            }
+            if (typeof raw === "number") {
+                rawMap.set(full, raw);
+                rawMap.set(full.toLowerCase(), raw);
+                if (info.id) {
+                    rawMap.set(info.id, raw);
+                    rawMap.set(info.id.toLowerCase(), raw);
+                }
             }
         }
+        rawModelLimitsCache = rawMap;
         return m;
     }
     catch {
@@ -2061,6 +2751,12 @@ async function getModelLimits(ctx) {
     if (!modelLimitsCache)
         modelLimitsCache = await loadModelLimits(ctx);
     return modelLimitsCache;
+}
+async function getRawModelLimits(ctx) {
+    if (!rawModelLimitsCache) {
+        await getModelLimits(ctx);
+    }
+    return rawModelLimitsCache ?? new Map();
 }
 // ── Redaction + telemetry helper ─────────────────────────────────────────────
 function redact(s) {

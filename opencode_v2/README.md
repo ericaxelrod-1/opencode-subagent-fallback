@@ -89,9 +89,17 @@ OpenCode 2.x enforces a hard `MAX_RETRY_ATTEMPTS = 10` ceiling per step. When `e
 1. `scheduleRolloverIfSpent` converts the retry into a clean step stop (`e.decision = { retry: false }`), resets `st.lastAttempt = -1` (so the upcoming `attempt=0` is not misclassified as a brand-new user turn), and defers the watchdog across the sleep.
 2. After the calculated delay, the plugin re-prompts the session (`ctx.session.prompt(...)`) with the captured prompt payload (`resume: true`), giving OpenCode a fresh 10-attempt step while **preserving** `st.tried`, `st.permFailed`, `st.seat`, `st.hops`, and `st.deadline`.
 
-### 5. Context-Overflow Pre-emption & Large-Context Routing
+### 5. Context-Overflow Pre-emption, Dynamic Compaction Curve & Large-Context Routing
 
-- **Pre-flight (`onContext`):** Estimates conversation size (`input + cache.read + prompt estimate`) against the current model's context limit. Once usage exceeds `1 - compactionRatio` (default 60% / `compactionRatio: 0.4`), it preemptively switches to the first fitting model in the large-context chain (`largeContextModel` → `agents[agent].largeContextFallback` → `defaultLargeContextFallback`).
+- **Dynamic Logarithmic Compaction Curve (`dynamicCompactionRatio`):** Rather than using a static trigger percentage across wildly disparate window sizes (which forces premature compaction on small models and risks context rot/cost explosions on large models), proactive compaction follows a dynamic logarithmic curve anchored to `compactionRatio` (default `0.4` = 40%) at the high end and 85% at the low end:
+  $$\text{Ratio}(W) = R_{\min} + (0.85 - R_{\min}) \times \frac{\log_2(1{,}048{,}576) - \log_2(W)}{\log_2(1{,}048{,}576) - \log_2(32{,}768)}$$
+  - **Below 32k ($W \le 32\text{k}$):** Clamped flat at **0.85 (85%)**, reserving a strict 15% safety headroom margin for assistant output and incoming tool results.
+  - **Above 1M ($W \ge 1\text{M}$):** Clamped at `compactionRatio` (e.g. 40% on 1M = 400k tokens, 800k on 2M).
+  - **Above 0.85:** Hard-capped at **0.85**; configuring `compactionRatio >= 0.85` flattens the curve to 0.85 across all models to protect generation headroom.
+  - **Intermediate Models:** Interpolates smoothly (e.g. 64k $\rightarrow$ 76%, 128k $\rightarrow$ 67%, `big-pickle` 136k usable $\rightarrow$ 66.5% / 90.4k tokens, 200k nominal $\rightarrow$ 61.5% / 123k tokens, 500k $\rightarrow$ 50%).
+  - **Dynamic Slope:** Modifying `compactionRatio` in `fallback.json` recalculates the entire slope (e.g. setting `0.30` drops the 1M trigger to 300k tokens while keeping $\le 32\text{k}$ models safely at 85%).
+- **Prompt Double-Counting Protection:** `conversationTokens` tracks `st.promptPending`. Prompt character estimations are only factored into context size on turn 1 or before the assistant's initial token chunk arrives. Once measured context tokens (`input + cache.read`) are received via event stream or hydrated from SQLite, `promptPending` is cleared, ensuring prompts and file attachments are never counted twice during tool calls or retries.
+- **Pre-flight Pre-emption (`onContext`):** Evaluates estimated conversation size against `limit * dynamicCompactionRatio(limit)`. If threshold is met, proactive self-compaction triggers (`ctx.session.compact`) with watchdog debounce. If conversation exceeds the model's usable limit, it preemptively switches to the large-context chain (`largeContextModel` → `agents[agent].largeContextFallback` → `defaultLargeContextFallback`).
 - **Pre-filter (`onRetry`):** Before switching to any fallback candidate, checks `contextFits()`; candidates too small for the current conversation are skipped in favor of the large-context chain.
 
 ### 6. Liveness Watchdog & Completion Gate
@@ -101,7 +109,10 @@ When `watchdog.enabled` is `true`, a periodic sweep (`sweepIntervalMs`, default 
 - **Pre-token & Mid-stream Guards:** Interrupts and recovers if no first token arrives within `firstTokenMs` (refreshed per LLM step in `onContext`) or if streaming stalls for `stallTimeoutMs`.
 - **Retry-Sleep Deferral:** `deferLiveness(sid, delay)` pauses the watchdog (`pausedUntil`) during `onRetry` backoff/cooldown sleeps so the watchdog never aborts a sleeping retry.
 - **Tool / Subagent Wait Protection:** Before interrupting, `runSweep` inspects `ctx.session.context` and skips interruption if the last assistant message has a `running`, `streaming`, or `pending` tool part (e.g., a parent session waiting on a long-running `subagent` call).
-- **Terminal & Completion Cleanup:** `runSweep`, `recover`, and `onIdle` unregister liveness cleanly when `checkCompletion(msgs)` passes or when a trailing `idle` message (`outcome: "succeeded"` or `"failed"`) is present, preventing post-completion re-prompt loops.
+- **Child Session Protection:** `runSweep` checks `ctx.session.get` for `parentID` and never calls `ctx.session.interrupt()` on background child/subagent sessions (preventing OpenCode V2 from emitting `<background-result state="cancelled">` while `recover()` revives the child).
+- **Terminal & Completion Cleanup:** `runSweep`, `recover`, and `onIdle` unregister liveness cleanly when `checkCompletion(msgs)` passes or when a trailing `idle` message (`outcome: "succeeded"`, `"failed"`, or `"interrupted"`) is present, preventing post-completion re-prompt loops.
+- **Terminal `provider.no-route` Failover & Persistent Blacklist:** When OpenCode throws `provider.no-route` / `Model unavailable: <model>` before `onRetry` runs, `onIdle` and `handleEvent` mark the model unavailable (`unavailableModels` with a 24h TTL persisted in `~/.config/opencode/fallback-state.json` alongside `blockedUntil`), switch to the next healthy candidate, and resume the turn.
+- **Error Classification & Budget Hardening:** `classifyError` extracts embedded `status_code=NNN` when HTTP `status` is `200` (SSE error wrappers), maps `ERR_CONVERSATION_LIMIT` / `input too long` / `prompt is too long` / `token limit` to `context_too_large`, evaluates `status >= 500` ahead of `"busy"` (`503` → `provider_level`), counts `coolingCandidates` waits toward `maxIterations`, and does not reset per-turn budgets on same-attempt (`attempt >= 2`) retries.
 
 ### 7. Restore Policy & Per-Model Semantic Options
 
@@ -143,3 +154,15 @@ npm run build      # Compile TypeScript → dist/
 npm run typecheck  # Type-check without emitting
 npm test           # Build and run dist/selftest.js
 ```
+
+---
+
+## Terminal `ModelUnavailableError` / Event Stream & Rollover Resilience
+
+- **`onIdle` turn-bounded error scan & idempotency:** Scans backward from the latest message until `type === "user"` (or a completed non-error assistant message) for `model_not_found` errors (`provider.no-route`), and deduplicates via `handledTerminalMsgIds` + `st.permFailed` / `st.seat` checks so multiple signals only trigger failover once.
+- **`consumeEvents` SDK V2 stream unwrap & `handleEvent` terminal routing:** Unwraps `Promise<{ stream }>` from `ctx.event.subscribe()`, handles `session.error` and `session.status` (`status.type === "idle"`), and routes terminal failures through `onIdle` → `failoverOnTerminalError`.
+- **`runSweep` fast terminal-idle detection:** Checks `isTerminalIdleMessage(msgs)` / `checkCompletion(msgs).ok` on every 5s sweep tick before waiting for `firstTokenMs`, cutting `ModelUnavailableError` recovery from 120s to ≤ 5s when OpenCode skips idle hooks/events.
+- **`initCatalog` live-catalog filter:** Only falls back to indexing `fallback.json` targets into `knownModelsCache` when `ctx.model.list()` and `opencode.json` produce an empty catalog.
+- **Pinned-model rollover:** When OpenCode's in-flight retry loop ignores `switchModel()` and retries `st.lastSwitchedFrom`, `onRetry` sets `decision = { retry: false }` and schedules a 50ms rollover `ctx.session.prompt()` onto `st.seat`.
+- **Token-progress budget reset & sticky rollover switch:** `isLivenessEventType()` includes `session.message.` / `message.updated` so productive multi-step sessions reset `st.hops`, `st.stickyUntil`, `st.lastAttempt`, and `st.deadline` on new token output, `onIdle()` clears `st.stickyUntil`, and `attempt >= 10` inside a sticky window breaks out to switch to a different healthy model before rolling over.
+- **`subagent` / `task` wrapper & `execute.after` sanitization:** `installTools()` wraps `subagent` / `task` `execute()` to catch child `SessionRunner.drain()` rate-limit/provider rejections and retry on the next healthy fallback model, while `onToolExecuteAfter()` sanitizes transient child errors so parent orchestrators never self-terminate on raw `AI.Error.RateLimit` strings.
