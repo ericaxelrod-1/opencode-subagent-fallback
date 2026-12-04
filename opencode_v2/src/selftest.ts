@@ -1559,6 +1559,74 @@ async function main(): Promise<void> {
     )
   }
 
+  console.log("\ndeterministic skill-gate guard + circuit breaker:")
+  {
+    __resetStateForTests()
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const tmp = mkdtempSync(join(tmpdir(), "ee-gate-guard-"))
+    const skillRoot = join(tmp, "election-evaluation")
+    const runDir = join(skillRoot, ".runs", "2026-12-04_11-00-00_abcd1234")
+    mkdirSync(join(skillRoot, "scripts"), { recursive: true })
+    mkdirSync(runDir, { recursive: true })
+    writeFileSync(
+      join(skillRoot, "scripts", "check_artifacts.py"),
+      "import json, sys\nprint(json.dumps({'status': 'FAILED', 'violations_count': 1, 'violations': [{'rule': 'MISSING_DOSSIER', 'path': '04_dossier/cand/dossier.json'}]}))\nsys.exit(1)\n",
+      "utf8",
+    )
+    try {
+      const gatePrompts: string[] = []
+      const msgsGate = [
+        { type: "user", id: "u1", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
+        { type: "assistant", id: "a1", time: { completed: 1 }, content: [{ type: "text", text: "Pipeline execution is currently in progress." }] },
+      ]
+      const baseGate = mockCtx([])
+      const ctxGate = {
+        ...baseGate,
+        session: {
+          ...baseGate.session,
+          context: async () => ({ data: msgsGate }),
+          prompt: async (p: any) => { gatePrompts.push(String(p?.text ?? "")) },
+        },
+      }
+      const fbGate = createFallback(ctxGate, { defaultFallback: ["a/m1"] } as any)
+      await fbGate.onIdle({ sessionID: "ses_gate" })
+      await fbGate.onIdle({ sessionID: "ses_gate" })
+      await fbGate.onIdle({ sessionID: "ses_gate" })
+      await fbGate.onIdle({ sessionID: "ses_gate" })
+      check(
+        "gate-guard blocks premature orchestrator idle and trips stale circuit breaker after 3 identical failures",
+        gatePrompts.length === 3 && gatePrompts[0].includes("DETERMINISTIC GATE CHECK"),
+        JSON.stringify({ count: gatePrompts.length }),
+      )
+
+      const msgsBreaker = [
+        { type: "user", id: "u2", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
+        { type: "assistant", id: "a2", time: { completed: 1 }, content: [{ type: "text", text: "STOPPED AT A BLOCKING GATE (CIRCUIT_BREAKER)." }] },
+      ]
+      const breakerPrompts: string[] = []
+      const baseBreaker = mockCtx([])
+      const ctxBreaker = {
+        ...baseBreaker,
+        session: {
+          ...baseBreaker.session,
+          context: async () => ({ data: msgsBreaker }),
+          prompt: async (p: any) => { breakerPrompts.push(String(p?.text ?? "")) },
+        },
+      }
+      const fbBreaker = createFallback(ctxBreaker, { defaultFallback: ["a/m1"] } as any)
+      await fbBreaker.onIdle({ sessionID: "ses_breaker" })
+      check(
+        "gate-guard respects skill CIRCUIT_BREAKER / STOPPED AT A BLOCKING GATE",
+        breakerPrompts.length === 0,
+        JSON.stringify({ count: breakerPrompts.length }),
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+
   console.log("\nselftest result:")
   if (failures === 0) { console.log("  all checks passed\n"); return }
   console.log(`  ${failures} check(s) failed\n`)

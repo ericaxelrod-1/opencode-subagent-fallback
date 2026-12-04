@@ -249,6 +249,7 @@ export interface Fallback {
     installTools: (editor: any) => void;
     installAgents: (editor: any) => Promise<void> | void;
     onToolExecuteBefore: (e: any) => Promise<void>;
+    onToolExecuteAfter: (e: any) => Promise<void>;
     consumeEvents: (ctx: any, signal?: AbortSignal) => Promise<void>;
     onModelRequest: (e: any) => Promise<void>;
     onHttpRequest: (e: any) => Promise<void>;

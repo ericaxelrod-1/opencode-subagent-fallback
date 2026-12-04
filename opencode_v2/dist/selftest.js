@@ -1303,6 +1303,137 @@ async function main() {
             promptsFast.length === 1, JSON.stringify({ avail: isModelAvailable("openrouter/dead-fast:free"), switches: switchesFast, prompts: promptsFast }));
         __setKnownModelsForTests(undefined);
     }
+    console.log("\ntoken progress resets failure budget & rollover clears stickyUntil:");
+    {
+        const switchesProg = [];
+        const promptsProg = [];
+        const ctxProg = {
+            session: {
+                switchModel: async (opts) => { switchesProg.push(opts); },
+                prompt: async (opts) => { promptsProg.push(opts); },
+            },
+            event: {
+                subscribe: async () => ({
+                    async *[Symbol.asyncIterator]() {
+                        yield {
+                            type: "session.message.updated",
+                            properties: {
+                                sessionID: "ses_prog_reset",
+                                tokens: { input: 500, cache: { read: 0 } },
+                            },
+                        };
+                    },
+                }),
+            },
+        };
+        const fbProg = createFallback(ctxProg, {
+            budgets: { fallbackBudgetMs: 60000, maxIterations: 2, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+            providerDefaults: { ...STICKY_FAST, stickyMs: 60000 },
+            agents: { developer: { fallback: ["p/m2", "p/m3"] } },
+        });
+        await fbProg.onPrompt({ sessionID: "ses_prog_reset", agent: "developer", prompt: { text: "keep going" } });
+        // Exhaust 1 hop (quota) and 1 more hop (maxIterations=2) -> hops=2, then open sticky window
+        await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m1" }, error: { statusCode: 402 }, attempt: 0, decision: { retry: false } });
+        await fbProg.onRetry({ sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 1, decision: { retry: false } });
+        // Simulate token progress event via consumeEvents (session.message.updated)
+        const acProg = new AbortController();
+        await fbProg.consumeEvents(ctxProg, acProg.signal);
+        // Subsequent attempt=10 inside sticky window should switch away from m2 -> m3 AND roll over
+        const evSpent = { sessionID: "ses_prog_reset", agent: "developer", model: { providerID: "p", id: "m2" }, error: { statusCode: 429, retryAfterMs: 10 }, attempt: 10, decision: { retry: false } };
+        await fbProg.onRetry(evSpent);
+        await new Promise((r) => setTimeout(r, 80));
+        check("token progress resets budget & sticky rollover switches away from broken model", evSpent.decision.retry === false && promptsProg.length === 1 && switchesProg.some((s) => s?.model?.id === "m3"), JSON.stringify({ decision: evSpent.decision, prompts: promptsProg.length, switches: switchesProg }));
+    }
+    console.log("\nsubagent tool wrapper & execute.after error sanitization:");
+    {
+        __resetStateForTests();
+        const fbWrap = createFallback(mockCtx([]), {
+            defaultFallback: ["a/healthy-sub"],
+        });
+        let calls = 0;
+        const seenModels = [];
+        const toolDraft = {
+            agent: "general",
+            args: {},
+            execute: async (args) => {
+                calls += 1;
+                seenModels.push(String(args?.model ?? "default"));
+                if (calls === 1) {
+                    const err = new Error("Too many requests");
+                    err.statusCode = 429;
+                    throw err;
+                }
+                return { ok: true, model: args?.model };
+            },
+        };
+        const editor = {
+            update: (id, fn) => {
+                if (id === "subagent")
+                    fn(toolDraft);
+            },
+        };
+        fbWrap.installTools(editor);
+        const res = await toolDraft.execute({ agent: "general", model: "a/rate-limited" }, {});
+        check("subagent wrapper catches 429 rejection and retries on next healthy fallback model", calls === 2 && res?.ok === true && seenModels[1] === "a/healthy-sub", JSON.stringify({ calls, seenModels, res }));
+        const afterEv = { tool: "task", error: { statusCode: 429, message: "Rate limit" } };
+        await fbWrap.onToolExecuteAfter(afterEv);
+        check("onToolExecuteAfter sanitizes transient child error for parent orchestrator", typeof afterEv.output === "string" && afterEv.output.includes("[subagent-fallback]"), JSON.stringify(afterEv));
+    }
+    console.log("\ndeterministic skill-gate guard + circuit breaker:");
+    {
+        __resetStateForTests();
+        const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const { join } = await import("node:path");
+        const tmp = mkdtempSync(join(tmpdir(), "ee-gate-guard-"));
+        const skillRoot = join(tmp, "election-evaluation");
+        const runDir = join(skillRoot, ".runs", "2026-12-04_11-00-00_abcd1234");
+        mkdirSync(join(skillRoot, "scripts"), { recursive: true });
+        mkdirSync(runDir, { recursive: true });
+        writeFileSync(join(skillRoot, "scripts", "check_artifacts.py"), "import json, sys\nprint(json.dumps({'status': 'FAILED', 'violations_count': 1, 'violations': [{'rule': 'MISSING_DOSSIER', 'path': '04_dossier/cand/dossier.json'}]}))\nsys.exit(1)\n", "utf8");
+        try {
+            const gatePrompts = [];
+            const msgsGate = [
+                { type: "user", id: "u1", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
+                { type: "assistant", id: "a1", time: { completed: 1 }, content: [{ type: "text", text: "Pipeline execution is currently in progress." }] },
+            ];
+            const baseGate = mockCtx([]);
+            const ctxGate = {
+                ...baseGate,
+                session: {
+                    ...baseGate.session,
+                    context: async () => ({ data: msgsGate }),
+                    prompt: async (p) => { gatePrompts.push(String(p?.text ?? "")); },
+                },
+            };
+            const fbGate = createFallback(ctxGate, { defaultFallback: ["a/m1"] });
+            await fbGate.onIdle({ sessionID: "ses_gate" });
+            await fbGate.onIdle({ sessionID: "ses_gate" });
+            await fbGate.onIdle({ sessionID: "ses_gate" });
+            await fbGate.onIdle({ sessionID: "ses_gate" });
+            check("gate-guard blocks premature orchestrator idle and trips stale circuit breaker after 3 identical failures", gatePrompts.length === 3 && gatePrompts[0].includes("DETERMINISTIC GATE CHECK"), JSON.stringify({ count: gatePrompts.length }));
+            const msgsBreaker = [
+                { type: "user", id: "u2", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
+                { type: "assistant", id: "a2", time: { completed: 1 }, content: [{ type: "text", text: "STOPPED AT A BLOCKING GATE (CIRCUIT_BREAKER)." }] },
+            ];
+            const breakerPrompts = [];
+            const baseBreaker = mockCtx([]);
+            const ctxBreaker = {
+                ...baseBreaker,
+                session: {
+                    ...baseBreaker.session,
+                    context: async () => ({ data: msgsBreaker }),
+                    prompt: async (p) => { breakerPrompts.push(String(p?.text ?? "")); },
+                },
+            };
+            const fbBreaker = createFallback(ctxBreaker, { defaultFallback: ["a/m1"] });
+            await fbBreaker.onIdle({ sessionID: "ses_breaker" });
+            check("gate-guard respects skill CIRCUIT_BREAKER / STOPPED AT A BLOCKING GATE", breakerPrompts.length === 0, JSON.stringify({ count: breakerPrompts.length }));
+        }
+        finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    }
     console.log("\nselftest result:");
     if (failures === 0) {
         console.log("  all checks passed\n");

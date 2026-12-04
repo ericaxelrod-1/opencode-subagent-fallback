@@ -27,6 +27,7 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs"
+import { execFile } from "node:child_process"
 import { join } from "node:path"
 import { homedir } from "node:os"
 
@@ -2104,6 +2105,100 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     })
   }
 
+  // ── deterministic skill-gate guard (prevents premature orchestrator idle) ─
+  const gateGuardState = new Map<string, { count: number; staleCount: number; lastSig: string }>()
+  const MAX_GATE_CONTINUATIONS = 5
+  const MAX_GATE_STALE = 3
+
+  const runCheckArtifacts = (scriptPath: string, runDir: string): Promise<{ ok: boolean; stdout: string }> =>
+    new Promise((resolve) => {
+      const execWith = (bin: string, allowFallback: boolean) => {
+        execFile(
+          bin,
+          [scriptPath, "--run-dir", runDir, "--terminal"],
+          { timeout: 5000, windowsHide: true },
+          (err: any, stdout) => {
+            if (allowFallback && err?.code === "ENOENT") {
+              execWith("python3", false)
+              return
+            }
+            resolve({ ok: !err, stdout: String(stdout ?? "") })
+          },
+        )
+      }
+      execWith("python", true)
+    })
+
+  const findActiveOrchestratorRun = (msgs: any[]): { skillRoot: string; runDir: string } | undefined => {
+    const serialized = msgs.map((m) => JSON.stringify(m)).join("\n").replace(/\\\\/g, "/")
+    // Only guard orchestrator sessions (not leaf PRR/judge subagents).
+    if (!/(?:init_run\.py|plan_dispatches\.py|check_artifacts\.py|run_gates\.py|election-evaluation[\\/]SKILL\.md)/.test(serialized)) {
+      return undefined
+    }
+    const re = /((?:[A-Za-z]:[\\/]|\/)[^\s"'<>|`*?\n]+?[\\/]election-evaluation)[\\/]\.runs[\\/]([0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[A-Za-z0-9]+)/g
+    let match: RegExpExecArray | null = null
+    let lastMatch: RegExpExecArray | null = null
+    while ((match = re.exec(serialized)) !== null) lastMatch = match
+    if (!lastMatch) return undefined
+    const skillRoot = lastMatch[1]
+    const runDir = join(skillRoot, ".runs", lastMatch[2])
+    if (!existsSync(join(skillRoot, "scripts", "check_artifacts.py")) || !existsSync(runDir)) return undefined
+    return { skillRoot, runDir }
+  }
+
+  const maybeEnforceSkillTerminalGate = async (sid: string | undefined, msgs: any[]): Promise<void> => {
+    if (!sid || !ctx?.session?.prompt || msgs.length === 0 || recoveringSessions.has(sid)) return
+    if (!checkCompletion(msgs).ok) return
+    const lastText = String(lastAssistantInTurn(msgs)?.content?.map?.((p: any) => p?.text ?? "").join(" ") ?? "")
+    if (/(?:CIRCUIT_BREAKER|STOPPED AT A BLOCKING GATE)/i.test(lastText)) return
+    const active = findActiveOrchestratorRun(msgs)
+    if (!active) return
+    const check = await runCheckArtifacts(join(active.skillRoot, "scripts", "check_artifacts.py"), active.runDir)
+    if (check.ok) {
+      gateGuardState.delete(sid)
+      return
+    }
+    let summary = "terminal artifacts incomplete"
+    let sig = "unknown"
+    try {
+      const parsed = JSON.parse(check.stdout)
+      const count = Number(parsed?.violations_count ?? 0)
+      const firstRules = Array.isArray(parsed?.violations)
+        ? parsed.violations.slice(0, 3).map((v: any) => `${v?.rule ?? "VIOLATION"}:${v?.path ?? ""}`).join(", ")
+        : ""
+      summary = `${count} violations (${firstRules})`
+      sig = `${count}:${firstRules}`
+    } catch {
+      sig = check.stdout.slice(0, 120)
+    }
+    const prev = gateGuardState.get(sid) ?? { count: 0, staleCount: 0, lastSig: "" }
+    const count = prev.count + 1
+    const staleCount = prev.lastSig === sig ? prev.staleCount + 1 : 0
+    gateGuardState.set(sid, { count, staleCount, lastSig: sig })
+    if (count > MAX_GATE_CONTINUATIONS || staleCount >= MAX_GATE_STALE) {
+      log(`gate-guard circuit breaker tripped for ${sid} (${active.runDir}): count=${count} stale=${staleCount} sig=${sig}`)
+      return
+    }
+    log(`gate-guard blocking premature idle for ${sid} (${active.runDir}): attempt=${count} ${summary}`)
+    recoveringSessions.add(sid)
+    try {
+      await Promise.resolve(
+        ctx.session.prompt({
+          sessionID: sid,
+          text:
+            `DETERMINISTIC GATE CHECK: Run ${active.runDir} has NOT passed check_artifacts.py --terminal (${summary}). ` +
+            `Do NOT stop or summarize mid-run. Resume from the current incomplete phase/step and execute all remaining phases until ` +
+            `both check_artifacts.py --terminal and run_gates.py --terminal exit 0 (or trip CIRCUIT_BREAKER if an unrecoverable blocking gate occurs).`,
+          resume: true,
+        }),
+      )
+    } catch (err: any) {
+      log(`gate-guard prompt failed for ${sid}: ${String(err)}`)
+    } finally {
+      recoveringSessions.delete(sid)
+    }
+  }
+
   // ── idle hook: restore policy (sticky by default, opt-in restore) ──────────
   const onIdle = async (e?: any): Promise<void> => {
     try {
@@ -2138,31 +2233,32 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         st.stickyUntil = 0
         st.lastAttempt = -1
       }
-      if (!st || !st.switched) return
       const check = checkCompletion(msgs)
-      // Success is only knowable once the turn finished — record it so the
-      // breaker's consecutive-failure streak resets on real recoveries.
-      if (check.ok) {
-        const b = breakersByModel.get(st.seat ?? "")
-        if (b) b.recordSuccess()
+      if (st && st.switched) {
+        // Success is only knowable once the turn finished — record it so the
+        // breaker's consecutive-failure streak resets on real recoveries.
+        if (check.ok) {
+          const b = breakersByModel.get(st.seat ?? "")
+          if (b) b.recordSuccess()
+        }
+        if ((fbOpts as any).restoreOnSuccess === true && check.ok) {
+          const current = lastAssistantInTurn(msgs)
+          const currentKey = current ? fmtModel(current?.model ?? current) : undefined
+          // After a failover, the completed assistant message was produced by st.seat,
+          // so a manual mid-turn user switch is detected by comparing against st.seat
+          // (not st.originalSeat) — otherwise restoreOnSuccess could never restore.
+          if (!currentKey || !st.seat || currentKey === st.seat) {
+            const target = st.originalSeat ?? st.seat
+            if (target) {
+              await ctx?.session?.switchModel({ sessionID: sid, model: toModelRef(target) })
+              st.switched = false
+              st.seat = target
+              st.tried = new Set<string>([target])
+            }
+          }
+        }
       }
-      if ((fbOpts as any).restoreOnSuccess !== true) return // sticky by default (O1)
-      if (!check.ok) return
-      const current = lastAssistantInTurn(msgs)
-      const currentKey = current ? fmtModel(current?.model ?? current) : undefined
-      // After a failover, the completed assistant message was produced by st.seat,
-      // so a manual mid-turn user switch is detected by comparing against st.seat
-      // (not st.originalSeat) — otherwise restoreOnSuccess could never restore.
-      if (currentKey && st.seat && currentKey !== st.seat) {
-        // the user switched manually mid-turn — never fight the user (R6)
-        return
-      }
-      const target = st.originalSeat ?? st.seat
-      if (!target) return
-      await ctx?.session?.switchModel({ sessionID: sid, model: toModelRef(target) })
-      st.switched = false
-      st.seat = target
-      st.tried = new Set<string>([target])
+      await maybeEnforceSkillTerminalGate(sid, msgs)
     } catch (err: any) {
       log(`idle hook failed: ${String(err)}`)
     }
