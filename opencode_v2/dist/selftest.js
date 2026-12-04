@@ -64,6 +64,8 @@ async function main() {
     t("500", { statusCode: 500 }, "provider_level");
     t("503 with busy text -> provider_level", { statusCode: 503, message: "Every provider for this model is busy right now." }, "provider_level");
     t("SSE status 200 + ERR_CONVERSATION_LIMIT -> context_too_large", { status: 200, message: "status_code=400, ***.ai input too long (ERR_CONVERSATION_LIMIT)" }, "context_too_large");
+    t("400 missing reasoning_content -> quota (fast failover)", { statusCode: 400, message: "Missing required parameter: 'messages[17].reasoning_content'. This model needs the reasoning of every earlier assistant message: send back the 'reasoning_content' returned with that message." }, "quota");
+    t("generic 400 -> transient", { statusCode: 400, message: "bad request" }, "transient");
     t("watchdog abort", { name: "WatchdogAbort" }, "transient");
     t("unexpected 418", { statusCode: 418 }, "fatal");
     t("ModelUnavailableError -> model_not_found", { name: "ModelUnavailableError", message: "Model unavailable: openrouter/xingchen-agi/xing4.0-29b-a4b:free" }, "model_not_found");
@@ -1433,6 +1435,33 @@ async function main() {
         finally {
             rmSync(tmp, { recursive: true, force: true });
         }
+    }
+    console.log("\ndynamic reasoning_content backfill (beam-contributor):");
+    {
+        __resetStateForTests();
+        const fbReq = createFallback(mockCtx([]), { defaultFallback: ["vercel/reflection/beam-contributor"] });
+        const beamReq = {
+            body: JSON.stringify({
+                model: "reflection/beam-contributor",
+                messages: [
+                    { role: "user", content: "hi" },
+                    { role: "assistant", content: "hello" },
+                    { role: "assistant", content: "kept", reasoning_content: "existing" },
+                ],
+            }),
+        };
+        await fbReq.onHttpRequest(beamReq);
+        const parsedBeam = JSON.parse(beamReq.body);
+        check("onHttpRequest backfills missing reasoning_content for reflection/beam-contributor only", parsedBeam.messages[1].reasoning_content === " " && parsedBeam.messages[2].reasoning_content === "existing", JSON.stringify(parsedBeam.messages));
+        const otherReq = {
+            body: JSON.stringify({
+                model: "opencode/big-pickle",
+                messages: [{ role: "assistant", content: "hello" }],
+            }),
+        };
+        await fbReq.onHttpRequest(otherReq);
+        const parsedOther = JSON.parse(otherReq.body);
+        check("onHttpRequest does not modify messages for non-beam models", parsedOther.messages[0].reasoning_content === undefined, JSON.stringify(parsedOther.messages));
     }
     console.log("\nselftest result:");
     if (failures === 0) {

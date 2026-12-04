@@ -281,6 +281,11 @@ export function classifyError(err) {
     }
     if (msg.includes("timeout") || msg.includes("timed out"))
         return { cls: "transient", retryAfterMs, detail: "timeout" };
+    if ((status === 400 || msg.includes("invalidrequest")) &&
+        msg.includes("reasoning_content") &&
+        msg.includes("earlier assistant message")) {
+        return { cls: "quota", retryAfterMs: 1000, detail: "missing reasoning_content" };
+    }
     if (status === 400)
         return { cls: "transient", retryAfterMs, detail: "provider 400" };
     if (typeof e?.isRetryable === "boolean" && e.isRetryable)
@@ -2392,19 +2397,58 @@ export function createFallback(ctx, opts) {
         }
     };
     // ── transport hooks (D6 / blueprint §5.9): model.request carries baseURL+headers ──
+    const needsReasoningBackfill = (modelId) => /reflection\/beam|beam-contributor/i.test(modelId);
+    const backfillMessagesArray = (msgs) => {
+        let changed = false;
+        for (const m of msgs) {
+            if (m && m.role === "assistant" && (m.reasoning_content === undefined || m.reasoning_content === null)) {
+                m.reasoning_content = " ";
+                changed = true;
+            }
+        }
+        return changed;
+    };
+    const backfillReasoningContent = (e) => {
+        if (!e || typeof e !== "object")
+            return;
+        const eventModel = fmtModel(e?.model);
+        if (Array.isArray(e.messages) && needsReasoningBackfill(eventModel)) {
+            backfillMessagesArray(e.messages);
+        }
+        if (typeof e.body === "string") {
+            try {
+                const parsed = JSON.parse(e.body);
+                const bodyModel = String(parsed?.model ?? eventModel);
+                if (Array.isArray(parsed?.messages) && needsReasoningBackfill(bodyModel)) {
+                    if (backfillMessagesArray(parsed.messages)) {
+                        e.body = JSON.stringify(parsed);
+                    }
+                }
+            }
+            catch { /* non-JSON body */ }
+        }
+        else if (e.body && typeof e.body === "object" && Array.isArray(e.body.messages)) {
+            const bodyModel = String(e.body.model ?? eventModel);
+            if (needsReasoningBackfill(bodyModel)) {
+                backfillMessagesArray(e.body.messages);
+            }
+        }
+    };
     const onModelRequest = async (e) => {
         try {
             // V2: switchModel causes OpenCode to resolve the target provider's native
             // baseURL and SDK driver automatically. Do NOT overwrite e.baseURL here —
             // forcing a relay URL breaks natively-proxied providers (opencode Zen, etc.).
-            // This hook is retained as a transport inspection point only.
+            backfillReasoningContent(e);
         }
         catch (err) {
             log(`model.request hook failed: ${String(err)}`);
         }
     };
     const onHttpRequest = async (e) => {
-        try { /* transport inspection point — blueprint §5.9 */ }
+        try {
+            backfillReasoningContent(e);
+        }
         catch (err) {
             log(`http.request hook failed: ${String(err)}`);
         }
