@@ -1666,6 +1666,40 @@ async function main(): Promise<void> {
     )
   }
 
+  console.log("\nstale deadline reset after onIdle wakeup (attempt=2):")
+  {
+    __resetStateForTests()
+    const switchesWake: any[] = []
+    const fbWake = createFallback(mockCtx(switchesWake), {
+      budgets: { fallbackBudgetMs: 60, maxIterations: 10, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+      providerDefaults: { ...STICKY_FAST },
+    })
+    await fbWake.onRetry({
+      sessionID: "ses_wake",
+      agent: "developer",
+      model: { providerID: "a", id: "small" },
+      error: { statusCode: 402 },
+      attempt: 2,
+      decision: { retry: false },
+    })
+    await fbWake.onIdle({ sessionID: "ses_wake" })
+    await new Promise((r) => setTimeout(r, 80))
+    const evWake: any = {
+      sessionID: "ses_wake",
+      agent: "developer",
+      model: { providerID: "a", id: "large" },
+      error: { statusCode: 402 },
+      attempt: 2,
+      decision: { retry: false },
+    }
+    await fbWake.onRetry(evWake)
+    check(
+      "attempt=2 after onIdle + elapsed budget resets deadline and fails over cleanly",
+      switchesWake.length === 2 && evWake.decision?.retry === true,
+      JSON.stringify({ switchesWake, decision: evWake.decision }),
+    )
+  }
+
   console.log("\nselftest result:")
   if (failures === 0) { console.log("  all checks passed\n"); return }
   console.log(`  ${failures} check(s) failed\n`)

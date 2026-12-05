@@ -1418,8 +1418,11 @@ export function createFallback(ctx, opts) {
                 // expired from a previous turn and the wall-clock budget immediately
                 // blocks all failover — observed live as "wall-clock budget exhausted"
                 // on the very first retry of every new turn.
-                if (attempt !== undefined && st.lastAttempt !== -1 && (attempt < st.lastAttempt || (attempt === 0 && st.lastAttempt === 0))) {
-                    log(`retry ${e.sessionID}: new turn detected (attempt ${attempt} <= ${st.lastAttempt}) — resetting per-turn state`);
+                if (attempt !== undefined &&
+                    (st.lastAttempt === -1
+                        ? now() >= st.deadline
+                        : (attempt < st.lastAttempt || (attempt === 0 && st.lastAttempt === 0)))) {
+                    log(`retry ${e.sessionID}: new turn detected (attempt ${attempt}, last=${st.lastAttempt}) — resetting per-turn state`);
                     resetTurnState(st, ctx, st.agent);
                 }
                 if (attempt !== undefined)
@@ -2077,6 +2080,9 @@ export function createFallback(ctx, opts) {
                 st.hops = 0;
                 st.stickyUntil = 0;
                 st.lastAttempt = -1;
+                st.tried.clear();
+                st.outProviders?.clear();
+                st.deadline = now() + (st.opts?.budgets?.fallbackBudgetMs ?? st.opts?.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs);
             }
             const check = checkCompletion(msgs);
             if (st && st.switched) {

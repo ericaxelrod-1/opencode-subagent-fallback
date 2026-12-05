@@ -1463,6 +1463,35 @@ async function main() {
         const parsedOther = JSON.parse(otherReq.body);
         check("onHttpRequest does not modify messages for non-beam models", parsedOther.messages[0].reasoning_content === undefined, JSON.stringify(parsedOther.messages));
     }
+    console.log("\nstale deadline reset after onIdle wakeup (attempt=2):");
+    {
+        __resetStateForTests();
+        const switchesWake = [];
+        const fbWake = createFallback(mockCtx(switchesWake), {
+            budgets: { fallbackBudgetMs: 60, maxIterations: 10, compactionRatio: 0.4, charsPerToken: 4, quotaThresholdMs: 600000, maxCooldownSleepMs: 30000 },
+            providerDefaults: { ...STICKY_FAST },
+        });
+        await fbWake.onRetry({
+            sessionID: "ses_wake",
+            agent: "developer",
+            model: { providerID: "a", id: "small" },
+            error: { statusCode: 402 },
+            attempt: 2,
+            decision: { retry: false },
+        });
+        await fbWake.onIdle({ sessionID: "ses_wake" });
+        await new Promise((r) => setTimeout(r, 80));
+        const evWake = {
+            sessionID: "ses_wake",
+            agent: "developer",
+            model: { providerID: "a", id: "large" },
+            error: { statusCode: 402 },
+            attempt: 2,
+            decision: { retry: false },
+        };
+        await fbWake.onRetry(evWake);
+        check("attempt=2 after onIdle + elapsed budget resets deadline and fails over cleanly", switchesWake.length === 2 && evWake.decision?.retry === true, JSON.stringify({ switchesWake, decision: evWake.decision }));
+    }
     console.log("\nselftest result:");
     if (failures === 0) {
         console.log("  all checks passed\n");
