@@ -35,3 +35,20 @@
   3. `runSweep` inspects `isTerminalIdleMessage(msgs)` before checking `silence < limit` (while still honoring `pausedUntil`).
   4. `initCatalog` only indexes `fallback.json` models when `knownModelsCache` from `ctx.model.list()` / `opencode.json` is empty.
   5. The `lastSwitchedFrom` abort guard schedules a 50ms `ctx.session.prompt()` rollover onto `st.seat` after breaking the pinned old model's retry loop.
+
+## ADR-006: Concurrent Subagent Contention & Parallel Thread Control (Status: UNDECIDED)
+- **Status:** `UNDECIDED` (issue and trade-offs recorded; no implementation selected yet).
+- **Context / Issue:** In multi-level subagent trees (`Root -> EE Orchestrator -> PRR Orchestrator -> Batch Workers`), an orchestrator can dispatch `7+` concurrent `subagent()` calls against a small shared free-tier model pool (`vercel/reflection/beam-contributor` at 5 RPM, `unorouter-custom/*:free` at 1 RPM). Because `subagent` callers and leaf workers draw from the same overlapping model pool and wait out `Retry-After` (`stickyMs`), concurrent sessions collide on the same RPM ceiling and wake up in lockstep (`2026-12-04_20-08-27_92e73135` had at least one session waiting on `429`s for `123.6` of `145.6` wall-clock minutes, `84.9%`). Note also that a binary "parent vs. subagent" split does not work because orchestrators are themselves subagents that spawn subagents.
+- **Possible Solutions & Trade-offs:**
+  1. **Per-model `nextWakeAt` reservation (staggered wakeup queue in `onRetry`):**
+     - *Pros:* Never blocks `subagent.execute()` (zero tool-timeout risk); preserves sticky waiting on working models; eliminates thundering-herd lockstep wakeups without hardcoding provider RPMs or parent/child roles.
+     - *Cons:* Does not reduce total concurrent in-flight threads or host memory pressure; overall throughput remains capped by the provider's RPM ceiling.
+  2. **Async semaphore / slot gate inside `subagent.execute()` (released on `onIdle` / `session.status.idle`):**
+     - *Pros:* Deterministically caps active concurrent child sessions from the plugin regardless of skill prompt compliance.
+     - *Cons:* Holding `subagent.execute()` open for 10+ minutes waiting for a slot risks tripping OpenCode's tool-execution timeout or parent stall watchdog; choosing slot counts without hardcoding per-provider limits is brittle.
+  3. **Skip actively cooling (`rateLimitedUntil > now()`) models at `subagent()` dispatch:**
+     - *Pros:* Non-blocking; avoids launching a fresh worker straight into an active `429` cooldown.
+     - *Cons:* Because failover is sticky by default, a transient `17s` `429` on a strong model permanently pins the new child to a weaker or `1 RPM` fallback model for its entire lifetime and accelerates exhaustion of secondary daily quotas.
+  4. **Skill-level wave sizing (`PRR` / `EE` `SKILL.md` capping waves to `2–3` concurrent workers):**
+     - *Pros:* Reduces both `429` collisions and host RAM pressure (`uv_spawn` OOM on 7.6 GB Windows hosts) with zero plugin complexity.
+     - *Cons:* Soft prompt-level guidance (depends on orchestrator LLM compliance rather than deterministic enforcement) and specific to those skills rather than global.
