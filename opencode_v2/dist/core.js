@@ -26,7 +26,6 @@
  *   7. cleanup, telemetry, redaction
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
-import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";
 const QUOTA_THRESHOLD_MS = 600000; // 10 min: beyond this a rate limit is a quota, not a blip
@@ -734,7 +733,18 @@ const unavailableModels = new Map();
 const UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000;
 const compactionModelOverrides = new Map();
 const handledTerminalMsgIds = new Set();
+const childFailoverState = new Map();
 let latestCompactionModelOverride;
+function setChildFailoverStatus(sid, status) {
+    if (!sid)
+        return;
+    if (childFailoverState.size >= 1000 && !childFailoverState.has(sid)) {
+        const oldestKey = childFailoverState.keys().next().value;
+        if (oldestKey)
+            childFailoverState.delete(oldestKey);
+    }
+    childFailoverState.set(sid, { status, updatedAt: now() });
+}
 export function __resetStateForTests() {
     sessions.clear();
     breakersByModel.clear();
@@ -746,6 +756,7 @@ export function __resetStateForTests() {
     knownModelsCache = undefined;
     compactionModelOverrides.clear();
     handledTerminalMsgIds.clear();
+    childFailoverState.clear();
     latestCompactionModelOverride = undefined;
     const dir = currentConfigDir || (process.env.OPENCODE_CONFIG_DIR ?? "");
     if (dir) {
@@ -1372,6 +1383,7 @@ export function createFallback(ctx, opts) {
                     typeof ctx?.session?.prompt === "function";
                 if (spent && !canRollover) {
                     log(`retry ${e.sessionID}: attempt budget (${MAX_RETRY_ATTEMPTS}) spent — keeping default decision`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     unregisterLiveness(e.sessionID);
                     return;
                 }
@@ -1379,6 +1391,7 @@ export function createFallback(ctx, opts) {
                     if (!canRollover || e?.decision?.retry !== true)
                         return;
                     const delay = typeof e.decision.delay === "number" && Number.isFinite(e.decision.delay) && e.decision.delay > 0 ? e.decision.delay : 0;
+                    setChildFailoverStatus(e.sessionID, "recovering");
                     e.decision = { retry: false };
                     const sid = e.sessionID;
                     const stCur = sessions.get(sid);
@@ -1429,9 +1442,11 @@ export function createFallback(ctx, opts) {
                     st.lastAttempt = attempt;
                 if (!isCompaction && st.switched && st.seat && failedKey !== st.seat && failedKey === st.lastSwitchedFrom) {
                     log(`retry ${e.sessionID}: received retry for previously switched model ${failedKey} while seat is ${st.seat} — aborting retry for old model`);
+                    const willRollover = typeof ctx?.session?.prompt === "function" && now() < st.deadline && st.hops <= maxIters;
+                    setChildFailoverStatus(e.sessionID, willRollover ? "recovering" : "exhausted");
                     e.decision = { retry: false };
                     st.lastSwitchedFrom = undefined;
-                    if (typeof ctx?.session?.prompt === "function" && now() < st.deadline && st.hops <= maxIters) {
+                    if (willRollover) {
                         const sid = e.sessionID;
                         const targetSeat = st.seat;
                         st.lastAttempt = -1;
@@ -1507,12 +1522,14 @@ export function createFallback(ctx, opts) {
                 // attempt on a candidate.
                 if (now() >= st.deadline) {
                     log(`retry ${e.sessionID}: wall-clock budget (${budgetMs}ms) exhausted — stopping retries`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     e.decision = { retry: false };
                     unregisterLiveness(e.sessionID);
                     return;
                 }
                 if (st.hops >= maxIters) {
                     log(`retry ${e.sessionID}: failover pass budget (${maxIters}) spent — stopping retries`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     e.decision = { retry: false };
                     unregisterLiveness(e.sessionID);
                     return;
@@ -1609,6 +1626,7 @@ export function createFallback(ctx, opts) {
                 }
                 if (!next) {
                     log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — stopping retries`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     if (c.cls !== "transient") {
                         e.decision = { retry: false };
                     }
@@ -1631,6 +1649,7 @@ export function createFallback(ctx, opts) {
                 }
                 if (!target) {
                     log(`retry ${e.sessionID}: no fallback candidate left for ${failedKey} — stopping retries`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     if (c.cls !== "transient") {
                         e.decision = { retry: false };
                     }
@@ -1671,6 +1690,7 @@ export function createFallback(ctx, opts) {
                 }
                 if (!switchSucceeded || !target) {
                     log(`retry ${e.sessionID}: switchModel failed and no fallback candidate left — keeping default decision`);
+                    setChildFailoverStatus(e.sessionID, "exhausted");
                     return;
                 }
                 if (isCompaction) {
@@ -1685,6 +1705,7 @@ export function createFallback(ctx, opts) {
                     st.hops <= maxIters) {
                     const sid = e.sessionID;
                     const delay = Math.max(nextCooldownMs(target, st), cooldownWaitMs);
+                    setChildFailoverStatus(sid, "recovering");
                     e.decision = { retry: false };
                     st.lastAttempt = -1;
                     deferLiveness(sid, Math.max(50, delay) + 500);
@@ -1933,6 +1954,7 @@ export function createFallback(ctx, opts) {
             st.hops += 1;
             st.lastAttempt = -1;
             log(`terminal ${sid}: switched ${failedKey} -> ${target} (${c.cls}, hop ${st.hops}/${maxIters})`);
+            setChildFailoverStatus(sid, "recovering");
             recoveringSessions.add(sid);
             try {
                 await ctx?.session?.prompt?.({
@@ -1950,97 +1972,6 @@ export function createFallback(ctx, opts) {
             }
             return true;
         });
-    };
-    // ── deterministic skill-gate guard (prevents premature orchestrator idle) ─
-    const gateGuardState = new Map();
-    const MAX_GATE_CONTINUATIONS = 5;
-    const MAX_GATE_STALE = 3;
-    const runCheckArtifacts = (scriptPath, runDir) => new Promise((resolve) => {
-        const execWith = (bin, allowFallback) => {
-            execFile(bin, [scriptPath, "--run-dir", runDir, "--terminal"], { timeout: 5000, windowsHide: true }, (err, stdout) => {
-                if (allowFallback && err?.code === "ENOENT") {
-                    execWith("python3", false);
-                    return;
-                }
-                resolve({ ok: !err, stdout: String(stdout ?? "") });
-            });
-        };
-        execWith("python", true);
-    });
-    const findActiveOrchestratorRun = (msgs) => {
-        const serialized = msgs.map((m) => JSON.stringify(m)).join("\n").replace(/\\\\/g, "/");
-        // Only guard orchestrator sessions (not leaf PRR/judge subagents).
-        if (!/(?:init_run\.py|plan_dispatches\.py|check_artifacts\.py|run_gates\.py|election-evaluation[\\/]SKILL\.md)/.test(serialized)) {
-            return undefined;
-        }
-        const re = /((?:[A-Za-z]:[\\/]|\/)[^\s"'<>|`*?\n]+?[\\/]election-evaluation)[\\/]\.runs[\\/]([0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[A-Za-z0-9]+)/g;
-        let match = null;
-        let lastMatch = null;
-        while ((match = re.exec(serialized)) !== null)
-            lastMatch = match;
-        if (!lastMatch)
-            return undefined;
-        const skillRoot = lastMatch[1];
-        const runDir = join(skillRoot, ".runs", lastMatch[2]);
-        if (!existsSync(join(skillRoot, "scripts", "check_artifacts.py")) || !existsSync(runDir))
-            return undefined;
-        return { skillRoot, runDir };
-    };
-    const maybeEnforceSkillTerminalGate = async (sid, msgs) => {
-        if (!sid || !ctx?.session?.prompt || msgs.length === 0 || recoveringSessions.has(sid))
-            return;
-        if (!checkCompletion(msgs).ok)
-            return;
-        const lastText = String(lastAssistantInTurn(msgs)?.content?.map?.((p) => p?.text ?? "").join(" ") ?? "");
-        if (/(?:CIRCUIT_BREAKER|STOPPED AT A BLOCKING GATE)/i.test(lastText))
-            return;
-        const active = findActiveOrchestratorRun(msgs);
-        if (!active)
-            return;
-        const check = await runCheckArtifacts(join(active.skillRoot, "scripts", "check_artifacts.py"), active.runDir);
-        if (check.ok) {
-            gateGuardState.delete(sid);
-            return;
-        }
-        let summary = "terminal artifacts incomplete";
-        let sig = "unknown";
-        try {
-            const parsed = JSON.parse(check.stdout);
-            const count = Number(parsed?.violations_count ?? 0);
-            const firstRules = Array.isArray(parsed?.violations)
-                ? parsed.violations.slice(0, 3).map((v) => `${v?.rule ?? "VIOLATION"}:${v?.path ?? ""}`).join(", ")
-                : "";
-            summary = `${count} violations (${firstRules})`;
-            sig = `${count}:${firstRules}`;
-        }
-        catch {
-            sig = check.stdout.slice(0, 120);
-        }
-        const prev = gateGuardState.get(sid) ?? { count: 0, staleCount: 0, lastSig: "" };
-        const count = prev.count + 1;
-        const staleCount = prev.lastSig === sig ? prev.staleCount + 1 : 0;
-        gateGuardState.set(sid, { count, staleCount, lastSig: sig });
-        if (count > MAX_GATE_CONTINUATIONS || staleCount >= MAX_GATE_STALE) {
-            log(`gate-guard circuit breaker tripped for ${sid} (${active.runDir}): count=${count} stale=${staleCount} sig=${sig}`);
-            return;
-        }
-        log(`gate-guard blocking premature idle for ${sid} (${active.runDir}): attempt=${count} ${summary}`);
-        recoveringSessions.add(sid);
-        try {
-            await Promise.resolve(ctx.session.prompt({
-                sessionID: sid,
-                text: `DETERMINISTIC GATE CHECK: Run ${active.runDir} has NOT passed check_artifacts.py --terminal (${summary}). ` +
-                    `Do NOT stop or summarize mid-run. Resume from the current incomplete phase/step and execute all remaining phases until ` +
-                    `both check_artifacts.py --terminal and run_gates.py --terminal exit 0 (or trip CIRCUIT_BREAKER if an unrecoverable blocking gate occurs).`,
-                resume: true,
-            }));
-        }
-        catch (err) {
-            log(`gate-guard prompt failed for ${sid}: ${String(err)}`);
-        }
-        finally {
-            recoveringSessions.delete(sid);
-        }
     };
     // ── idle hook: restore policy (sticky by default, opt-in restore) ──────────
     const onIdle = async (e) => {
@@ -2085,6 +2016,9 @@ export function createFallback(ctx, opts) {
                 st.deadline = now() + (st.opts?.budgets?.fallbackBudgetMs ?? st.opts?.budgetMs ?? DEFAULTS.budgets.fallbackBudgetMs);
             }
             const check = checkCompletion(msgs);
+            if (sid && check.ok && !recoveringSessions.has(sid) && childFailoverState.get(sid)?.status === "recovering") {
+                setChildFailoverStatus(sid, "recovered");
+            }
             if (st && st.switched) {
                 // Success is only knowable once the turn finished — record it so the
                 // breaker's consecutive-failure streak resets on real recoveries.
@@ -2110,7 +2044,6 @@ export function createFallback(ctx, opts) {
                     }
                 }
             }
-            await maybeEnforceSkillTerminalGate(sid, msgs);
         }
         catch (err) {
             log(`idle hook failed: ${String(err)}`);
@@ -2392,10 +2325,10 @@ export function createFallback(ctx, opts) {
                 return;
             const c = classifyError(errObj);
             if (c.cls === "transient" || c.cls === "quota" || c.cls === "provider_level") {
-                log(`tool execute.after: sanitizing child ${c.cls} error for parent orchestrator`);
+                log(`tool execute.after: sanitizing child ${c.cls} error for parent`);
                 e.output =
                     e.output ??
-                        `[subagent-fallback] Subagent step interrupted by transient ${c.detail ?? c.cls}; re-dispatch the unfinished batch to continue.`;
+                        `[subagent-fallback] Subagent step interrupted by transient ${c.detail ?? c.cls}; retry to continue.`;
             }
         }
         catch (err) {
@@ -2440,12 +2373,93 @@ export function createFallback(ctx, opts) {
             }
         }
     };
+    const BG_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/gi;
+    const sanitizeBgText = (text) => {
+        if (!text.includes("<background-result") || childFailoverState.size === 0) {
+            return { text, changed: false };
+        }
+        let changed = false;
+        const updated = text.replace(BG_RESULT_RE, (full, attrs, body) => {
+            if (!/\bstate\s*=\s*["']error["']/i.test(attrs))
+                return full;
+            const sidMatch = /\bsessionID\s*=\s*["']([^"']+)["']/i.exec(attrs);
+            const childSid = sidMatch?.[1];
+            if (!childSid)
+                return full;
+            const st = childFailoverState.get(childSid);
+            if (!st || st.status === "exhausted")
+                return full;
+            if (st.status === "recovered") {
+                const cls = classifyError({ message: body }).cls;
+                if (cls !== "transient" && cls !== "quota" && cls !== "provider_level" && cls !== "model_not_found") {
+                    return full;
+                }
+            }
+            changed = true;
+            const newAttrs = attrs.replace(/\bstate\s*=\s*(["'])error\1/i, 'state=$1running$1');
+            const replacementBody = st.status === "recovering"
+                ? "\nSubagent is still running (transparent model failover in progress). Do not retry or spawn a duplicate; wait for the completion result.\n"
+                : "\nSubagent recovered from a transient provider error via transparent model failover.\n";
+            return `<background-result${newAttrs}>${replacementBody}</background-result>`;
+        });
+        return { text: updated, changed };
+    };
+    const sanitizeBgMessagesArray = (msgs) => {
+        if (childFailoverState.size === 0)
+            return false;
+        let changed = false;
+        for (const m of msgs) {
+            if (!m || typeof m !== "object")
+                continue;
+            if (typeof m.content === "string") {
+                const res = sanitizeBgText(m.content);
+                if (res.changed) {
+                    m.content = res.text;
+                    changed = true;
+                }
+            }
+            else if (Array.isArray(m.content)) {
+                for (const part of m.content) {
+                    if (part && typeof part === "object" && typeof part.text === "string") {
+                        const res = sanitizeBgText(part.text);
+                        if (res.changed) {
+                            part.text = res.text;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        return changed;
+    };
+    const sanitizeBackgroundFailoverResults = (e) => {
+        if (!e || typeof e !== "object" || childFailoverState.size === 0)
+            return;
+        if (Array.isArray(e.messages)) {
+            sanitizeBgMessagesArray(e.messages);
+        }
+        if (typeof e.body === "string") {
+            if (e.body.includes("<background-result")) {
+                try {
+                    const parsed = JSON.parse(e.body);
+                    if (Array.isArray(parsed?.messages) && sanitizeBgMessagesArray(parsed.messages)) {
+                        e.body = JSON.stringify(parsed);
+                    }
+                }
+                catch { /* non-JSON body */ }
+            }
+        }
+        else if (e.body && typeof e.body === "object" && Array.isArray(e.body.messages)) {
+            sanitizeBgMessagesArray(e.body.messages);
+        }
+    };
     const onModelRequest = async (e) => {
         try {
             // V2: switchModel causes OpenCode to resolve the target provider's native
             // baseURL and SDK driver automatically. Do NOT overwrite e.baseURL here —
             // forcing a relay URL breaks natively-proxied providers (opencode Zen, etc.).
             backfillReasoningContent(e);
+            sanitizeBackgroundFailoverResults(e);
         }
         catch (err) {
             log(`model.request hook failed: ${String(err)}`);
@@ -2454,6 +2468,7 @@ export function createFallback(ctx, opts) {
     const onHttpRequest = async (e) => {
         try {
             backfillReasoningContent(e);
+            sanitizeBackgroundFailoverResults(e);
         }
         catch (err) {
             log(`http.request hook failed: ${String(err)}`);

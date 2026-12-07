@@ -1381,60 +1381,111 @@ async function main() {
         await fbWrap.onToolExecuteAfter(afterEv);
         check("onToolExecuteAfter sanitizes transient child error for parent orchestrator", typeof afterEv.output === "string" && afterEv.output.includes("[subagent-fallback]"), JSON.stringify(afterEv));
     }
-    console.log("\ndeterministic skill-gate guard + circuit breaker:");
+    console.log("\ntransparent child failover (suppresses rollover 429 errors from parent until exhausted):");
     {
         __resetStateForTests();
-        const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
-        const { tmpdir } = await import("node:os");
-        const { join } = await import("node:path");
-        const tmp = mkdtempSync(join(tmpdir(), "ee-gate-guard-"));
-        const skillRoot = join(tmp, "election-evaluation");
-        const runDir = join(skillRoot, ".runs", "2026-12-04_11-00-00_abcd1234");
-        mkdirSync(join(skillRoot, "scripts"), { recursive: true });
-        mkdirSync(runDir, { recursive: true });
-        writeFileSync(join(skillRoot, "scripts", "check_artifacts.py"), "import json, sys\nprint(json.dumps({'status': 'FAILED', 'violations_count': 1, 'violations': [{'rule': 'MISSING_DOSSIER', 'path': '04_dossier/cand/dossier.json'}]}))\nsys.exit(1)\n", "utf8");
-        try {
-            const gatePrompts = [];
-            const msgsGate = [
-                { type: "user", id: "u1", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
-                { type: "assistant", id: "a1", time: { completed: 1 }, content: [{ type: "text", text: "Pipeline execution is currently in progress." }] },
-            ];
-            const baseGate = mockCtx([]);
-            const ctxGate = {
-                ...baseGate,
-                session: {
-                    ...baseGate.session,
-                    context: async () => ({ data: msgsGate }),
-                    prompt: async (p) => { gatePrompts.push(String(p?.text ?? "")); },
+        const baseCtx = mockCtx([]);
+        const promptsChild = [];
+        const ctxChild = {
+            ...baseCtx,
+            session: {
+                ...baseCtx.session,
+                prompt: async (p) => { promptsChild.push(p); },
+                context: async () => ({
+                    data: [
+                        { type: "user", id: "u1", content: [{ type: "text", text: "do work" }] },
+                        { type: "assistant", id: "a1", time: { completed: 1 }, content: [{ type: "text", text: "done" }] },
+                    ],
+                }),
+            },
+        };
+        const fbBg = createFallback(ctxChild, {
+            agents: { general: { fallback: ["p1/m1", "p2/m2"] } },
+            defaultFallback: ["p1/m1", "p2/m2"],
+            providerDefaults: { stickyMs: 0 },
+        });
+        // 1) Child hits 429 on p1/m1 -> switches to p2/m2
+        await fbBg.onPrompt({ sessionID: "ses_child_1", agent: "general", prompt: { text: "do work" } });
+        await fbBg.onRetry({
+            sessionID: "ses_child_1",
+            agent: "general",
+            model: { providerID: "p1", id: "m1" },
+            error: { statusCode: 429, message: "Too many requests" },
+            attempt: 0,
+            decision: { retry: true, delay: 0 },
+        });
+        // 2) OpenCode retries old model p1/m1 -> core.ts triggers rollover (retry: false + prompt)
+        const evRollChild = {
+            sessionID: "ses_child_1",
+            agent: "general",
+            model: { providerID: "p1", id: "m1" },
+            error: { statusCode: 429, message: "Too many requests" },
+            attempt: 1,
+            decision: { retry: true, delay: 0 },
+        };
+        await fbBg.onRetry(evRollChild);
+        check("child rollover aborts old-model retry loop", evRollChild.decision.retry === false);
+        // 3) Parent outgoing model request carries OpenCode's <background-result state="error"> -> must be sanitized to running
+        const parentReqRecovering = {
+            body: JSON.stringify({
+                model: "p2/m2",
+                messages: [
+                    {
+                        role: "user",
+                        content: '<background-result kind="subagent" sessionID="ses_child_1" state="error" description="worker">\nToo many requests (429)\n</background-result>',
+                    },
+                ],
+            }),
+        };
+        await fbBg.onModelRequest(parentReqRecovering);
+        const parsedRec = JSON.parse(parentReqRecovering.body);
+        check("parent model request sanitizes <background-result state='error'> while child is actively rolling over", parsedRec.messages[0].content.includes('state="running"') && !parsedRec.messages[0].content.includes("Too many requests"), parsedRec.messages[0].content);
+        // 4) Child completes cleanly -> earlier transient rollover error remains sanitized in parent history
+        await fbBg.onIdle({ sessionID: "ses_child_1" });
+        const parentReqRecovered = {
+            messages: [
+                {
+                    role: "user",
+                    content: [{ type: "text", text: '<background-result kind="subagent" sessionID="ses_child_1" state="error">\nToo many requests (429)\n</background-result>' }],
                 },
-            };
-            const fbGate = createFallback(ctxGate, { defaultFallback: ["a/m1"] });
-            await fbGate.onIdle({ sessionID: "ses_gate" });
-            await fbGate.onIdle({ sessionID: "ses_gate" });
-            await fbGate.onIdle({ sessionID: "ses_gate" });
-            await fbGate.onIdle({ sessionID: "ses_gate" });
-            check("gate-guard blocks premature orchestrator idle and trips stale circuit breaker after 3 identical failures", gatePrompts.length === 3 && gatePrompts[0].includes("DETERMINISTIC GATE CHECK"), JSON.stringify({ count: gatePrompts.length }));
-            const msgsBreaker = [
-                { type: "user", id: "u2", content: [{ type: "text", text: `Run ${skillRoot}/scripts/init_run.py in ${runDir}` }] },
-                { type: "assistant", id: "a2", time: { completed: 1 }, content: [{ type: "text", text: "STOPPED AT A BLOCKING GATE (CIRCUIT_BREAKER)." }] },
-            ];
-            const breakerPrompts = [];
-            const baseBreaker = mockCtx([]);
-            const ctxBreaker = {
-                ...baseBreaker,
-                session: {
-                    ...baseBreaker.session,
-                    context: async () => ({ data: msgsBreaker }),
-                    prompt: async (p) => { breakerPrompts.push(String(p?.text ?? "")); },
-                },
-            };
-            const fbBreaker = createFallback(ctxBreaker, { defaultFallback: ["a/m1"] });
-            await fbBreaker.onIdle({ sessionID: "ses_breaker" });
-            check("gate-guard respects skill CIRCUIT_BREAKER / STOPPED AT A BLOCKING GATE", breakerPrompts.length === 0, JSON.stringify({ count: breakerPrompts.length }));
-        }
-        finally {
-            rmSync(tmp, { recursive: true, force: true });
-        }
+            ],
+        };
+        await fbBg.onModelRequest(parentReqRecovered);
+        check("stale rollover 429 stays sanitized after child recovers cleanly", parentReqRecovered.messages[0].content[0].text.includes('state="running"'), parentReqRecovered.messages[0].content[0].text);
+        // 5) Separate child exhausts all fallback candidates -> terminal error MUST pass through untouched
+        await fbBg.onPrompt({ sessionID: "ses_child_2", agent: "general", prompt: { text: "do work" } });
+        await fbBg.onRetry({
+            sessionID: "ses_child_2",
+            agent: "general",
+            model: { providerID: "p1", id: "m1" },
+            error: { statusCode: 403, message: "Forbidden" },
+            attempt: 0,
+            decision: { retry: true, delay: 0 },
+        });
+        await fbBg.onRetry({
+            sessionID: "ses_child_2",
+            agent: "general",
+            model: { providerID: "p2", id: "m2" },
+            error: { statusCode: 403, message: "Forbidden" },
+            attempt: 1,
+            decision: { retry: true, delay: 0 },
+        });
+        const parentReqExhausted = {
+            body: JSON.stringify({
+                model: "p2/m2",
+                messages: [
+                    {
+                        role: "user",
+                        content: '<background-result kind="subagent" sessionID="ses_child_2" state="error">\nForbidden\n</background-result>',
+                    },
+                ],
+            }),
+        };
+        await fbBg.onModelRequest(parentReqExhausted);
+        const parsedExh = JSON.parse(parentReqExhausted.body);
+        check("exhausted child terminal error passes through to parent untouched", parsedExh.messages[0].content.includes('state="error"') && parsedExh.messages[0].content.includes("Forbidden"), parsedExh.messages[0].content);
+        check("onIdle does not inject skill-specific gate prompts", !promptsChild.some((p) => String(p?.text ?? "").includes("DETERMINISTIC GATE CHECK")), JSON.stringify(promptsChild));
+        await fbBg.dispose();
     }
     console.log("\ndynamic reasoning_content backfill (beam-contributor):");
     {
