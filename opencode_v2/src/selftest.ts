@@ -1811,7 +1811,41 @@ async function main(): Promise<void> {
         childPrompted === 1,
       JSON.stringify({ childInterrupted, childSwitches, childPrompted }),
     )
+
     await fbChildStall.dispose()
+
+    // Session armed solely via onContext (e.g. child subagent or post-onIdle rollover without onPrompt) is watched & switched by runSweep
+    __resetStateForTests()
+    let ctxOnlyInterrupted = 0
+    const ctxOnlySwitches: any[] = []
+    const ctxOnlyMock: any = {
+      session: {
+        switchModel: async (p: any) => { ctxOnlySwitches.push(p) },
+        context: async () => ({
+          data: [
+            { type: "user", text: "resume" },
+            { type: "assistant", content: [{ type: "reasoning", text: "stalled..." }] },
+          ],
+        }),
+        interrupt: async () => { ctxOnlyInterrupted += 1; return {} },
+        prompt: async () => ({}),
+      },
+      event: { subscribe: () => ({ [Symbol.asyncIterator]: async function* () {} }) },
+    }
+    const fbCtxOnly = createFallback(ctxOnlyMock, {
+      defaultFallback: ["u/hung-model", "u/next-healthy"],
+      providerDefaults: { ...STICKY_FAST },
+      watchdog: { enabled: true, firstTokenMs: 10, stallTimeoutMs: 10, sweepIntervalMs: 5000, debounceMs: 5000, compactionDebounceMs: 120000 },
+    } as any)
+    await fbCtxOnly.onContext({ sessionID: "ses_ctx_only_child", model: { providerID: "u", id: "hung-model" } })
+    await new Promise((r) => setTimeout(r, 25))
+    await __runSweepForTests(ctxOnlyMock, {} as any)
+    check(
+      "onContext arms watchdog liveness and switches stalled model even without prior onPrompt",
+      ctxOnlyInterrupted === 1 && ctxOnlySwitches.length === 1 && ctxOnlySwitches[0]?.model?.id === "next-healthy",
+      JSON.stringify({ ctxOnlyInterrupted, ctxOnlySwitches }),
+    )
+    await fbCtxOnly.dispose()
     await fbBg.dispose()
   }
 

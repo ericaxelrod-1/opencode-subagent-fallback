@@ -747,6 +747,7 @@ function setChildFailoverStatus(sid, status) {
 }
 export function __resetStateForTests() {
     sessions.clear();
+    liveness.clear();
     breakersByModel.clear();
     blockedUntilByModel.clear();
     unavailableModels.clear();
@@ -1829,7 +1830,7 @@ export function createFallback(ctx, opts) {
         try {
             sanitizeBackgroundFailoverResults(e);
             const sid = e?.sessionID ?? e?.input?.sessionID;
-            const l = sid ? liveness.get(sid) : undefined;
+            const l = sid ? ensureLiveness(ctx, sid, fbOpts) : undefined;
             if (l) {
                 const t = now();
                 l.startedAt = t;
@@ -1853,7 +1854,10 @@ export function createFallback(ctx, opts) {
             if (e?.input && typeof e.input === "object")
                 e.input = { ...e.input, options };
             // P1 #10: proactive context-overflow pre-emption & proactive self-compaction (V1 parity)
-            const st = sid ? sessions.get(sid) : undefined;
+            let st = sid ? sessions.get(sid) : undefined;
+            if (!st && sid && key && key !== "unknown") {
+                st = stateFor(ctx, sid, key, e?.agent ?? e?.input?.agent, fbOpts, sid);
+            }
             if (st && !st.switched && key && key !== "unknown") {
                 st.seat = key;
                 st.originalSeat = key;
@@ -2800,6 +2804,8 @@ function isLivenessEventType(type) {
         "session.retry.",
         "session.message.",
         "message.updated",
+        "message.part.updated",
+        "message.part.delta",
     ];
     return prefixes.some((p) => type.startsWith(p));
 }
