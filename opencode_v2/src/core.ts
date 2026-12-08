@@ -1687,6 +1687,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
           (typeof pcfg?.retryDelayMs === "number" ? pcfg.retryDelayMs : undefined) ??
           (typeof fbOpts.interceptor?.fastRetryMs === "number" ? fbOpts.interceptor.fastRetryMs : undefined) ??
           backoffFor(e.attempt ?? 0)
+        setChildFailoverStatus(e.sessionID, "recovering")
         e.decision = { retry: true, delay }
         deferLiveness(e.sessionID, delay)
         scheduleRolloverIfSpent()
@@ -1798,6 +1799,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
           cooldownWaitMs = waitMs
           if (next === failedKey) {
             st.hops += 1
+            setChildFailoverStatus(e.sessionID, "recovering")
             e.decision = { retry: true, delay: waitMs }
             deferLiveness(e.sessionID, waitMs)
             scheduleRolloverIfSpent()
@@ -1933,6 +1935,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         // meaningless once we have moved to a different model. Sleep only the
         // next model's cooldown — 0 when it has no active rate-limit window (O1:
         // sticky failover writes one durable model-switched artifact).
+        setChildFailoverStatus(e.sessionID, "recovering")
         e.decision = { retry: true, delay: Math.max(nextCooldownMs(target, st), cooldownWaitMs) }
         deferLiveness(e.sessionID, e.decision.delay)
         scheduleRolloverIfSpent()
@@ -2481,11 +2484,10 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       const errObj = e?.error
       if (!errObj) return
       const c = classifyError(errObj)
-      if (c.cls === "transient" || c.cls === "quota" || c.cls === "provider_level") {
+      if (c.cls !== "fatal") {
         log(`tool execute.after: sanitizing child ${c.cls} error for parent`)
-        e.output =
-          e.output ??
-          `[subagent-fallback] Subagent step interrupted by transient ${c.detail ?? c.cls}; retry to continue.`
+        e.output = `[subagent-fallback] Subagent step interrupted by ${c.detail ?? c.cls}; retry to continue.`
+        e.error = undefined
       }
     } catch (err: any) {
       log(`tool execute.after hook error: ${String(err)}`)
@@ -2534,36 +2536,46 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
   const BG_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/gi
 
   const sanitizeBgText = (text: string): { text: string; changed: boolean } => {
-    if (!text.includes("<background-result") || childFailoverState.size === 0) {
+    if (!text.includes("<background-result")) {
       return { text, changed: false }
     }
     let changed = false
     const updated = text.replace(BG_RESULT_RE, (full, attrs: string, body: string) => {
-      if (!/\bstate\s*=\s*["']error["']/i.test(attrs)) return full
+      const stateMatch = /\bstate\s*=\s*(["'])([^"']+)\1/i.exec(attrs)
+      const stateVal = (stateMatch?.[2] ?? "").toLowerCase()
+      // Strict allowlist: only completed and running pass through unconditionally.
+      // Every non-completed failure/interruption state (error, cancelled, failed, interrupted, timeout, ...)
+      // is suppressed by default unless fallback has explicitly exhausted for this child.
+      if (!stateVal || stateVal === "completed" || stateVal === "running") return full
+
       const sidMatch = /\bsessionID\s*=\s*["']([^"']+)["']/i.exec(attrs)
       const childSid = sidMatch?.[1]
-      if (!childSid) return full
-      const st = childFailoverState.get(childSid)
-      if (!st || st.status === "exhausted") return full
-      if (st.status === "recovered") {
+      const st = childSid ? childFailoverState.get(childSid) : undefined
+
+      // Only allow through when fallback genuinely exhausted (breaker/budget/chain spent),
+      // or when an untracked child hit a non-cancelled fatal (non-failover) error.
+      if (st?.status === "exhausted") return full
+      if (!st && stateVal !== "cancelled") {
         const cls = classifyError({ message: body }).cls
-        if (cls !== "transient" && cls !== "quota" && cls !== "provider_level" && cls !== "model_not_found") {
-          return full
-        }
+        if (cls === "fatal") return full
       }
+      if (st?.status === "recovered" && stateVal !== "cancelled") {
+        const cls = classifyError({ message: body }).cls
+        if (cls === "fatal") return full
+      }
+
       changed = true
-      const newAttrs = attrs.replace(/\bstate\s*=\s*(["'])error\1/i, 'state=$1running$1')
+      const newAttrs = attrs.replace(/\bstate\s*=\s*(["'])[^"']+\1/i, 'state=$1running$1')
       const replacementBody =
-        st.status === "recovering"
-          ? "\nSubagent is still running (transparent model failover in progress). Do not retry or spawn a duplicate; wait for the completion result.\n"
-          : "\nSubagent recovered from a transient provider error via transparent model failover.\n"
+        st?.status === "recovered"
+          ? "\nSubagent recovered from a transient provider error via transparent model failover.\n"
+          : "\nSubagent is still running (transparent model failover in progress). Do not retry or spawn a duplicate; wait for the completion result.\n"
       return `<background-result${newAttrs}>${replacementBody}</background-result>`
     })
     return { text: updated, changed }
   }
 
   const sanitizeBgMessagesArray = (msgs: any[]): boolean => {
-    if (childFailoverState.size === 0) return false
     let changed = false
     for (const m of msgs) {
       if (!m || typeof m !== "object") continue
@@ -2584,26 +2596,53 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
           }
         }
       }
+      // Gemini native format: { parts: [{ text: "..." }] }
+      if (Array.isArray(m.parts)) {
+        for (const part of m.parts) {
+          if (part && typeof part === "object" && typeof part.text === "string") {
+            const res = sanitizeBgText(part.text)
+            if (res.changed) {
+              part.text = res.text
+              changed = true
+            }
+          }
+        }
+      }
+    }
+    return changed
+  }
+
+  const sanitizeBgPayload = (obj: any): boolean => {
+    if (!obj || typeof obj !== "object") return false
+    let changed = false
+    if (Array.isArray(obj.messages) && sanitizeBgMessagesArray(obj.messages)) changed = true
+    if (Array.isArray(obj.contents) && sanitizeBgMessagesArray(obj.contents)) changed = true
+    if (typeof obj.input === "string") {
+      const res = sanitizeBgText(obj.input)
+      if (res.changed) {
+        obj.input = res.text
+        changed = true
+      }
+    } else if (Array.isArray(obj.input) && sanitizeBgMessagesArray(obj.input)) {
+      changed = true
     }
     return changed
   }
 
   const sanitizeBackgroundFailoverResults = (e: any): void => {
-    if (!e || typeof e !== "object" || childFailoverState.size === 0) return
-    if (Array.isArray(e.messages)) {
-      sanitizeBgMessagesArray(e.messages)
-    }
+    if (!e || typeof e !== "object") return
+    sanitizeBgPayload(e)
     if (typeof e.body === "string") {
       if (e.body.includes("<background-result")) {
         try {
           const parsed = JSON.parse(e.body)
-          if (Array.isArray(parsed?.messages) && sanitizeBgMessagesArray(parsed.messages)) {
+          if (sanitizeBgPayload(parsed)) {
             e.body = JSON.stringify(parsed)
           }
         } catch { /* non-JSON body */ }
       }
-    } else if (e.body && typeof e.body === "object" && Array.isArray(e.body.messages)) {
-      sanitizeBgMessagesArray(e.body.messages)
+    } else if (e.body && typeof e.body === "object") {
+      sanitizeBgPayload(e.body)
     }
   }
 
@@ -3026,6 +3065,7 @@ async function recover(ctx: any, sid: string): Promise<void> {
     if (hasActiveToolPart(msgs)) return // waiting on an active tool / subagent call
     const st = sessions.get(sid)
     const payload = st?.prompt
+    setChildFailoverStatus(sid, "recovering")
     recoveringSessions.add(sid)
     try {
       await ctx?.session?.prompt?.({

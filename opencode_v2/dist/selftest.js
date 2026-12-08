@@ -1470,6 +1470,14 @@ async function main() {
             attempt: 1,
             decision: { retry: true, delay: 0 },
         });
+        await fbBg.onRetry({
+            sessionID: "ses_child_2",
+            agent: "general",
+            model: { providerID: "a", id: "small" },
+            error: { statusCode: 403, message: "Forbidden" },
+            attempt: 2,
+            decision: { retry: true, delay: 0 },
+        });
         const parentReqExhausted = {
             body: JSON.stringify({
                 model: "p2/m2",
@@ -1485,6 +1493,41 @@ async function main() {
         const parsedExh = JSON.parse(parentReqExhausted.body);
         check("exhausted child terminal error passes through to parent untouched", parsedExh.messages[0].content.includes('state="error"') && parsedExh.messages[0].content.includes("Forbidden"), parsedExh.messages[0].content);
         check("onIdle does not inject skill-specific gate prompts", !promptsChild.some((p) => String(p?.text ?? "").includes("DETERMINISTIC GATE CHECK")), JSON.stringify(promptsChild));
+        // 6) Allowlist enforcement: state="cancelled" and untracked rate-limit errors suppressed (even with empty state),
+        //    while state="completed" passes through untouched, and Responses API / Gemini wire formats are covered.
+        __resetStateForTests();
+        const cancelAndWireReq = {
+            body: JSON.stringify({
+                input: [
+                    {
+                        role: "user",
+                        content: '<background-result kind="subagent" sessionID="ses_untracked_1" state="cancelled">\nSubagent cancelled\n</background-result>',
+                    },
+                    {
+                        role: "user",
+                        content: '<background-result kind="subagent" sessionID="ses_untracked_2" state="error">\nProvider returned error (429 rate limit)\n</background-result>',
+                    },
+                    {
+                        role: "user",
+                        content: '<background-result kind="subagent" sessionID="ses_done_1" state="completed">\nFinal worker receipt\n</background-result>',
+                    },
+                ],
+                contents: [
+                    {
+                        role: "user",
+                        parts: [
+                            { text: '<background-result kind="subagent" sessionID="ses_gem_1" state="cancelled">\nSubagent cancelled\n</background-result>' },
+                        ],
+                    },
+                ],
+            }),
+        };
+        await fbBg.onModelRequest(cancelAndWireReq);
+        const parsedWire = JSON.parse(cancelAndWireReq.body);
+        check("state='cancelled' on untracked child is suppressed to state='running' (Responses API input)", parsedWire.input[0].content.includes('state="running"') && !parsedWire.input[0].content.includes("Subagent cancelled"), parsedWire.input[0].content);
+        check("untracked recoverable provider error is suppressed before consumeEvents catches up", parsedWire.input[1].content.includes('state="running"') && !parsedWire.input[1].content.includes("Provider returned error"), parsedWire.input[1].content);
+        check("state='completed' passes through untouched", parsedWire.input[2].content.includes('state="completed"') && parsedWire.input[2].content.includes("Final worker receipt"), parsedWire.input[2].content);
+        check("Gemini native contents[].parts[].text wire format is also sanitized", parsedWire.contents[0].parts[0].text.includes('state="running"'), parsedWire.contents[0].parts[0].text);
         await fbBg.dispose();
     }
     console.log("\ndynamic reasoning_content backfill (beam-contributor):");
