@@ -2004,6 +2004,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
   // ── context hook: per-model semantic options via e.options keyed on e.model (D6) ──
   const onContext = async (e: any): Promise<void> => {
     try {
+      logHookShapeOnce("context", e)
       const sid = e?.sessionID ?? e?.input?.sessionID
       const l = sid ? liveness.get(sid) : undefined
       if (l) {
@@ -2646,8 +2647,21 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     }
   }
 
+  const loggedHookShapes = new Set<string>()
+  const logHookShapeOnce = (hookName: string, e: any): void => {
+    if (loggedHookShapes.has(hookName) || !e || typeof e !== "object") return
+    loggedHookShapes.add(hookName)
+    const keys = Object.keys(e).join(",")
+    const bodyType = e.body === undefined ? "undef" : e.body === null ? "null" : (e.body?.constructor?.name ?? typeof e.body)
+    const bodyKeys = e.body && typeof e.body === "object" && !Array.isArray(e.body) && !(e.body instanceof Uint8Array) ? Object.keys(e.body).slice(0, 12).join(",") : ""
+    const initKeys = e.init && typeof e.init === "object" ? Object.keys(e.init).slice(0, 12).join(",") : ""
+    const reqKeys = e.request && typeof e.request === "object" ? Object.keys(e.request).slice(0, 12).join(",") : ""
+    log(`hook-shape ${hookName}: keys=[${keys}] bodyType=${bodyType} bodyKeys=[${bodyKeys}] initKeys=[${initKeys}] reqKeys=[${reqKeys}]`)
+  }
+
   const onModelRequest = async (e: any): Promise<void> => {
     try {
+      logHookShapeOnce("model.request", e)
       // V2: switchModel causes OpenCode to resolve the target provider's native
       // baseURL and SDK driver automatically. Do NOT overwrite e.baseURL here —
       // forcing a relay URL breaks natively-proxied providers (opencode Zen, etc.).
@@ -2660,6 +2674,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
 
   const onHttpRequest = async (e: any): Promise<void> => {
     try {
+      logHookShapeOnce("http.request", e)
       backfillReasoningContent(e)
       sanitizeBackgroundFailoverResults(e)
     } catch (err: any) { log(`http.request hook failed: ${String(err)}`) }

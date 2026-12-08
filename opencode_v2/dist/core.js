@@ -1827,6 +1827,7 @@ export function createFallback(ctx, opts) {
     // ── context hook: per-model semantic options via e.options keyed on e.model (D6) ──
     const onContext = async (e) => {
         try {
+            logHookShapeOnce("context", e);
             const sid = e?.sessionID ?? e?.input?.sessionID;
             const l = sid ? liveness.get(sid) : undefined;
             if (l) {
@@ -2492,8 +2493,21 @@ export function createFallback(ctx, opts) {
             sanitizeBgPayload(e.body);
         }
     };
+    const loggedHookShapes = new Set();
+    const logHookShapeOnce = (hookName, e) => {
+        if (loggedHookShapes.has(hookName) || !e || typeof e !== "object")
+            return;
+        loggedHookShapes.add(hookName);
+        const keys = Object.keys(e).join(",");
+        const bodyType = e.body === undefined ? "undef" : e.body === null ? "null" : (e.body?.constructor?.name ?? typeof e.body);
+        const bodyKeys = e.body && typeof e.body === "object" && !Array.isArray(e.body) && !(e.body instanceof Uint8Array) ? Object.keys(e.body).slice(0, 12).join(",") : "";
+        const initKeys = e.init && typeof e.init === "object" ? Object.keys(e.init).slice(0, 12).join(",") : "";
+        const reqKeys = e.request && typeof e.request === "object" ? Object.keys(e.request).slice(0, 12).join(",") : "";
+        log(`hook-shape ${hookName}: keys=[${keys}] bodyType=${bodyType} bodyKeys=[${bodyKeys}] initKeys=[${initKeys}] reqKeys=[${reqKeys}]`);
+    };
     const onModelRequest = async (e) => {
         try {
+            logHookShapeOnce("model.request", e);
             // V2: switchModel causes OpenCode to resolve the target provider's native
             // baseURL and SDK driver automatically. Do NOT overwrite e.baseURL here —
             // forcing a relay URL breaks natively-proxied providers (opencode Zen, etc.).
@@ -2506,6 +2520,7 @@ export function createFallback(ctx, opts) {
     };
     const onHttpRequest = async (e) => {
         try {
+            logHookShapeOnce("http.request", e);
             backfillReasoningContent(e);
             sanitizeBackgroundFailoverResults(e);
         }
