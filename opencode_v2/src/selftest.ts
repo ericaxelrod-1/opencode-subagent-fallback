@@ -1745,6 +1745,34 @@ async function main(): Promise<void> {
       parsedWire.contents[0].parts[0].text.includes('state="running"'),
       parsedWire.contents[0].parts[0].text,
     )
+    // OpenCode 2.4.2 context hook passes e.messages directly (model.request has no messages/body)
+    const ctxHookEvent: any = {
+      sessionID: "ses_parent_bg",
+      model: { providerID: "u", id: "parent-m" },
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_1" state="cancelled">\nSubagent cancelled\n</background-result>' },
+          ],
+        },
+        {
+          info: { role: "user" },
+          parts: [
+            { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_2" state="error">\n429 Too Many Requests\n</background-result>' },
+            { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_ok" state="completed">\nClean result\n</background-result>' },
+          ],
+        },
+      ],
+    }
+    await fbBg.onContext(ctxHookEvent)
+    check(
+      "onContext sanitizes e.messages directly (OpenCode 2.4.2 real hook shape)",
+      ctxHookEvent.messages[0].content[0].text.includes('state="running"') &&
+        ctxHookEvent.messages[1].parts[0].text.includes('state="running"') &&
+        ctxHookEvent.messages[1].parts[1].text.includes('state="completed"'),
+      JSON.stringify(ctxHookEvent.messages),
+    )
     await fbBg.dispose()
   }
 

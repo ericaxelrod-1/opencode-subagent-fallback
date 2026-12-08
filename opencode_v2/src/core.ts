@@ -2004,7 +2004,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
   // ── context hook: per-model semantic options via e.options keyed on e.model (D6) ──
   const onContext = async (e: any): Promise<void> => {
     try {
-      logHookShapeOnce("context", e)
+      sanitizeBackgroundFailoverResults(e)
       const sid = e?.sessionID ?? e?.input?.sessionID
       const l = sid ? liveness.get(sid) : undefined
       if (l) {
@@ -2566,6 +2566,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       }
 
       changed = true
+      log(`bg-sanitize: suppressed state=${stateVal} child=${childSid ?? "unknown"} tracked=${st?.status ?? "none"}`)
       const newAttrs = attrs.replace(/\bstate\s*=\s*(["'])[^"']+\1/i, 'state=$1running$1')
       const replacementBody =
         st?.status === "recovered"
@@ -2576,10 +2577,46 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     return { text: updated, changed }
   }
 
+  const sanitizeBgPart = (part: any): boolean => {
+    if (!part || typeof part !== "object") return false
+    let changed = false
+    for (const field of ["text", "content", "output"] as const) {
+      if (typeof part[field] === "string") {
+        const res = sanitizeBgText(part[field])
+        if (res.changed) {
+          part[field] = res.text
+          changed = true
+        }
+      }
+    }
+    if (part.output && typeof part.output === "object" && typeof part.output.value === "string") {
+      const res = sanitizeBgText(part.output.value)
+      if (res.changed) {
+        part.output.value = res.text
+        changed = true
+      }
+    }
+    if (part.state && typeof part.state === "object" && typeof part.state.output === "string") {
+      const res = sanitizeBgText(part.state.output)
+      if (res.changed) {
+        part.state.output = res.text
+        changed = true
+      }
+    }
+    return changed
+  }
+
   const sanitizeBgMessagesArray = (msgs: any[]): boolean => {
     let changed = false
     for (const m of msgs) {
       if (!m || typeof m !== "object") continue
+      if (typeof m.text === "string") {
+        const res = sanitizeBgText(m.text)
+        if (res.changed) {
+          m.text = res.text
+          changed = true
+        }
+      }
       if (typeof m.content === "string") {
         const res = sanitizeBgText(m.content)
         if (res.changed) {
@@ -2588,25 +2625,13 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
         }
       } else if (Array.isArray(m.content)) {
         for (const part of m.content) {
-          if (part && typeof part === "object" && typeof part.text === "string") {
-            const res = sanitizeBgText(part.text)
-            if (res.changed) {
-              part.text = res.text
-              changed = true
-            }
-          }
+          if (sanitizeBgPart(part)) changed = true
         }
       }
-      // Gemini native format: { parts: [{ text: "..." }] }
+      // OpenCode context messages ({ info, parts }) and Gemini native ({ parts })
       if (Array.isArray(m.parts)) {
         for (const part of m.parts) {
-          if (part && typeof part === "object" && typeof part.text === "string") {
-            const res = sanitizeBgText(part.text)
-            if (res.changed) {
-              part.text = res.text
-              changed = true
-            }
-          }
+          if (sanitizeBgPart(part)) changed = true
         }
       }
     }
@@ -2647,21 +2672,8 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     }
   }
 
-  const loggedHookShapes = new Set<string>()
-  const logHookShapeOnce = (hookName: string, e: any): void => {
-    if (loggedHookShapes.has(hookName) || !e || typeof e !== "object") return
-    loggedHookShapes.add(hookName)
-    const keys = Object.keys(e).join(",")
-    const bodyType = e.body === undefined ? "undef" : e.body === null ? "null" : (e.body?.constructor?.name ?? typeof e.body)
-    const bodyKeys = e.body && typeof e.body === "object" && !Array.isArray(e.body) && !(e.body instanceof Uint8Array) ? Object.keys(e.body).slice(0, 12).join(",") : ""
-    const initKeys = e.init && typeof e.init === "object" ? Object.keys(e.init).slice(0, 12).join(",") : ""
-    const reqKeys = e.request && typeof e.request === "object" ? Object.keys(e.request).slice(0, 12).join(",") : ""
-    log(`hook-shape ${hookName}: keys=[${keys}] bodyType=${bodyType} bodyKeys=[${bodyKeys}] initKeys=[${initKeys}] reqKeys=[${reqKeys}]`)
-  }
-
   const onModelRequest = async (e: any): Promise<void> => {
     try {
-      logHookShapeOnce("model.request", e)
       // V2: switchModel causes OpenCode to resolve the target provider's native
       // baseURL and SDK driver automatically. Do NOT overwrite e.baseURL here —
       // forcing a relay URL breaks natively-proxied providers (opencode Zen, etc.).
@@ -2674,7 +2686,6 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
 
   const onHttpRequest = async (e: any): Promise<void> => {
     try {
-      logHookShapeOnce("http.request", e)
       backfillReasoningContent(e)
       sanitizeBackgroundFailoverResults(e)
     } catch (err: any) { log(`http.request hook failed: ${String(err)}`) }

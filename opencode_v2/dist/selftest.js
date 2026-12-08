@@ -1528,6 +1528,30 @@ async function main() {
         check("untracked recoverable provider error is suppressed before consumeEvents catches up", parsedWire.input[1].content.includes('state="running"') && !parsedWire.input[1].content.includes("Provider returned error"), parsedWire.input[1].content);
         check("state='completed' passes through untouched", parsedWire.input[2].content.includes('state="completed"') && parsedWire.input[2].content.includes("Final worker receipt"), parsedWire.input[2].content);
         check("Gemini native contents[].parts[].text wire format is also sanitized", parsedWire.contents[0].parts[0].text.includes('state="running"'), parsedWire.contents[0].parts[0].text);
+        // OpenCode 2.4.2 context hook passes e.messages directly (model.request has no messages/body)
+        const ctxHookEvent = {
+            sessionID: "ses_parent_bg",
+            model: { providerID: "u", id: "parent-m" },
+            messages: [
+                {
+                    role: "user",
+                    content: [
+                        { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_1" state="cancelled">\nSubagent cancelled\n</background-result>' },
+                    ],
+                },
+                {
+                    info: { role: "user" },
+                    parts: [
+                        { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_2" state="error">\n429 Too Many Requests\n</background-result>' },
+                        { type: "text", text: '<background-result kind="subagent" sessionID="ses_ctx_ok" state="completed">\nClean result\n</background-result>' },
+                    ],
+                },
+            ],
+        };
+        await fbBg.onContext(ctxHookEvent);
+        check("onContext sanitizes e.messages directly (OpenCode 2.4.2 real hook shape)", ctxHookEvent.messages[0].content[0].text.includes('state="running"') &&
+            ctxHookEvent.messages[1].parts[0].text.includes('state="running"') &&
+            ctxHookEvent.messages[1].parts[1].text.includes('state="completed"'), JSON.stringify(ctxHookEvent.messages));
         await fbBg.dispose();
     }
     console.log("\ndynamic reasoning_content backfill (beam-contributor):");
