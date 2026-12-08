@@ -1552,6 +1552,40 @@ async function main() {
         check("onContext sanitizes e.messages directly (OpenCode 2.4.2 real hook shape)", ctxHookEvent.messages[0].content[0].text.includes('state="running"') &&
             ctxHookEvent.messages[1].parts[0].text.includes('state="running"') &&
             ctxHookEvent.messages[1].parts[1].text.includes('state="completed"'), JSON.stringify(ctxHookEvent.messages));
+        // Stalled child subagent (with parentID) is interrupted, switched to next model, and resumed by watchdog
+        let childInterrupted = 0;
+        let childPrompted = 0;
+        const childSwitches = [];
+        const ctxChildStall = {
+            session: {
+                get: async () => ({ data: { id: "ses_stalled_child", parentID: "ses_parent_bg" } }),
+                switchModel: async (p) => { childSwitches.push(p); },
+                context: async () => ({
+                    data: [
+                        { type: "user", text: "do research" },
+                        { type: "assistant", content: [{ type: "reasoning", text: "thinking..." }] },
+                        ...(childInterrupted > 0 ? [{ type: "idle", outcome: "interrupted" }] : []),
+                    ],
+                }),
+                interrupt: async () => { childInterrupted += 1; return {}; },
+                prompt: async () => { childPrompted += 1; return {}; },
+            },
+            event: { subscribe: () => ({ [Symbol.asyncIterator]: async function* () { } }) },
+        };
+        const fbChildStall = createFallback(ctxChildStall, {
+            defaultFallback: ["u/hung-model", "u/next-healthy"],
+            providerDefaults: { ...STICKY_FAST },
+            watchdog: { enabled: true, firstTokenMs: 10, stallTimeoutMs: 10, sweepIntervalMs: 5000, debounceMs: 5000, compactionDebounceMs: 120000 },
+        });
+        await fbChildStall.onPrompt({ sessionID: "ses_stalled_child", agent: "developer", model: { providerID: "u", id: "hung-model" }, prompt: { text: "do research" } });
+        await fbChildStall.onContext({ sessionID: "ses_stalled_child", model: { providerID: "u", id: "hung-model" } });
+        await new Promise((r) => setTimeout(r, 25));
+        await __runSweepForTests(ctxChildStall, {});
+        check("watchdog interrupts, switches model, and resumes stalled child subagent", childInterrupted === 1 &&
+            childSwitches.length === 1 &&
+            childSwitches[0]?.model?.id === "next-healthy" &&
+            childPrompted === 1, JSON.stringify({ childInterrupted, childSwitches, childPrompted }));
+        await fbChildStall.dispose();
         await fbBg.dispose();
     }
     console.log("\ndynamic reasoning_content backfill (beam-contributor):");

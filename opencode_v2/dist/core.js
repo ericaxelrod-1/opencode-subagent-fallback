@@ -2916,7 +2916,9 @@ async function recover(ctx, sid) {
     try {
         const msgs = await readFlatMessages(ctx, sid);
         const check = checkCompletion(msgs);
-        if (check.ok || isTerminalIdleMessage(msgs)) {
+        const last = msgs[msgs.length - 1];
+        const terminalNonInterrupt = last?.type === "idle" && (last?.outcome === "succeeded" || last?.outcome === "failed");
+        if (check.ok || terminalNonInterrupt) {
             unregisterLiveness(sid);
             return; // turn actually completed or terminally failed while we were away
         }
@@ -2925,6 +2927,27 @@ async function recover(ctx, sid) {
         const st = sessions.get(sid);
         const payload = st?.prompt;
         setChildFailoverStatus(sid, "recovering");
+        // Switch away from the stalled model before re-prompting so we do not re-hang on the same stream.
+        if (st && st.seat && st.seat !== "unknown") {
+            st.tried.add(st.seat);
+            let target = nextCandidate(st);
+            while (target && !isModelAvailable(target)) {
+                st.tried.add(target);
+                target = nextCandidate(st);
+            }
+            if (target) {
+                try {
+                    await ctx?.session?.switchModel?.({ sessionID: sid, model: toModelRef(target) });
+                    logLine(`watchdog ${sid}: switched stalled ${st.seat} -> ${target}`, st.opts);
+                    st.lastSwitchedFrom = st.seat;
+                    st.switched = true;
+                    st.seat = target;
+                    st.hops += 1;
+                    st.stickyUntil = 0;
+                }
+                catch { /* best effort — resume on current model if switchModel fails */ }
+            }
+        }
         recoveringSessions.add(sid);
         try {
             await ctx?.session?.prompt?.({
@@ -3007,25 +3030,10 @@ async function runSweep(ctx, opts, onTerminal) {
             l.lastPartAt = t;
             continue;
         }
-        // Never call session.interrupt() on a background child/subagent session:
-        // OpenCode V2 treats session.interrupt() as an external cancellation and
-        // emits <background-result state="cancelled"> to the parent immediately.
-        let isChildSession = false;
-        try {
-            const sInfo = await ctx?.session?.get?.({ path: { id: sid } });
-            const sData = sInfo?.data ?? sInfo;
-            if (typeof sData?.parentID === "string" && sData.parentID.length > 0)
-                isChildSession = true;
-        }
-        catch { /* best effort */ }
-        if (isChildSession) {
-            l.startedAt = t;
-            l.lastPartAt = t;
-            continue;
-        }
-        // Recovery: interrupt, then verify via context before re-prompting.
-        // (Single recovery path — l.onStall IS the recovery; do not call recover
-        // twice for the same stall.)
+        // Recovery: mark recovering BEFORE interrupt() so onContext suppresses any
+        // <background-result state="cancelled"> emitted for a background child session,
+        // then interrupt and switch+resume via l.onStall (single recovery path).
+        setChildFailoverStatus(sid, "recovering");
         logLine(`watchdog ${sid}: ${seenFirstToken ? "stall" : "first-token"} timeout (${silence}ms >= ${limit}ms) — interrupting`, opts);
         armOurAbort(sid, t);
         try {
