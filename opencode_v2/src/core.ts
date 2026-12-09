@@ -1996,7 +1996,7 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
       st.promptPending = true
       // Register liveness for this session so pre-token stalls are watched
       // even before the first streaming event lands (P1 #9).
-      if (sid) ensureLiveness(ctx, sid, fbOpts)
+      if (sid) ensureLiveness(ctx, sid, fbOpts, e?.model ? fmtModel(e.model) : undefined)
     } catch (err: any) {
       log(`prompt hook failed: ${String(err)}`)
     }
@@ -2007,15 +2007,15 @@ export function createFallback(ctx: any, opts?: Partial<FallbackOptions>): Fallb
     try {
       sanitizeBackgroundFailoverResults(e)
       const sid = e?.sessionID ?? e?.input?.sessionID
-      const l = sid ? ensureLiveness(ctx, sid, fbOpts) : undefined
+      const model = e?.model ?? e?.input?.model
+      const key = fmtModel(model)
+      const l = sid ? ensureLiveness(ctx, sid, fbOpts, key) : undefined
       if (l) {
         const t = now()
         l.startedAt = t
         l.lastPartAt = t
         l.pausedUntil = undefined
       }
-      const model = e?.model ?? e?.input?.model
-      const key = fmtModel(model)
       const fbFile = loadFallbackFile(ctx)
       const entry = findFallbackEntry(fbFile, key)
       const options: Record<string, any> = { ...(e?.options ?? e?.input?.options ?? {}) }
@@ -2917,18 +2917,24 @@ const watchdogTimers = new Set<ReturnType<typeof setInterval>>()
 
 function registerLiveness(sid: string, l: LivenessState): void { liveness.set(sid, l) }
 function unregisterLiveness(sid: string): void { liveness.delete(sid) }
-function ensureLiveness(ctx: any, sid: string, opts: FallbackOptions): LivenessState | undefined {
+function ensureLiveness(ctx: any, sid: string, opts: FallbackOptions, modelKey?: string): LivenessState | undefined {
+  const pcfg = modelKey && modelKey !== "unknown" ? opts.providers?.[providerOf(modelKey)] : undefined
+  const firstTokenMs = pcfg?.firstTokenMs ?? opts.watchdog?.firstTokenMs ?? DEFAULTS.watchdog.firstTokenMs ?? 120000
+  const stallTimeoutMs = pcfg?.stallTimeoutMs ?? opts.watchdog?.stallTimeoutMs ?? DEFAULTS.watchdog.stallTimeoutMs ?? 90000
   let l = liveness.get(sid)
   if (!l) {
     l = {
       startedAt: now(),
       lastPartAt: now(),
       firstTokenReceived: false,
-      firstTokenMs: opts.watchdog?.firstTokenMs ?? DEFAULTS.watchdog.firstTokenMs ?? 120000,
-      stallTimeoutMs: opts.watchdog?.stallTimeoutMs ?? DEFAULTS.watchdog.stallTimeoutMs ?? 90000,
+      firstTokenMs,
+      stallTimeoutMs,
       onStall: async (s) => { await recover(ctx, s) },
     }
     registerLiveness(sid, l)
+  } else if (modelKey && modelKey !== "unknown") {
+    l.firstTokenMs = firstTokenMs
+    l.stallTimeoutMs = stallTimeoutMs
   }
   return l
 }

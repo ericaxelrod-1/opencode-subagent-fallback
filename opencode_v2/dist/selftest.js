@@ -1614,6 +1614,34 @@ async function main() {
         await __runSweepForTests(ctxOnlyMock, {});
         check("onContext arms watchdog liveness and switches stalled model even without prior onPrompt", ctxOnlyInterrupted === 1 && ctxOnlySwitches.length === 1 && ctxOnlySwitches[0]?.model?.id === "next-healthy", JSON.stringify({ ctxOnlyInterrupted, ctxOnlySwitches }));
         await fbCtxOnly.dispose();
+        // Per-provider firstTokenMs/stallTimeoutMs override takes precedence over top-level watchdog defaults
+        __resetStateForTests();
+        let slowProvInterrupted = 0;
+        const slowProvCtx = {
+            session: {
+                switchModel: async () => { },
+                context: async () => ({
+                    data: [
+                        { type: "user", text: "slow provider" },
+                        { type: "assistant", content: [{ type: "reasoning", text: "thinking..." }] },
+                    ],
+                }),
+                interrupt: async () => { slowProvInterrupted += 1; return {}; },
+                prompt: async () => ({}),
+            },
+            event: { subscribe: () => ({ [Symbol.asyncIterator]: async function* () { } }) },
+        };
+        const fbSlowProv = createFallback(slowProvCtx, {
+            defaultFallback: ["slowprov/m1", "u/next"],
+            providerDefaults: { ...STICKY_FAST },
+            providers: { slowprov: { ...STICKY_FAST, firstTokenMs: 5000, stallTimeoutMs: 5000 } },
+            watchdog: { enabled: true, firstTokenMs: 10, stallTimeoutMs: 10, sweepIntervalMs: 5000, debounceMs: 5000, compactionDebounceMs: 120000 },
+        });
+        await fbSlowProv.onContext({ sessionID: "ses_slow_prov", model: { providerID: "slowprov", id: "m1" } });
+        await new Promise((r) => setTimeout(r, 25));
+        await __runSweepForTests(slowProvCtx, {});
+        check("ensureLiveness honors per-provider firstTokenMs/stallTimeoutMs override over top-level watchdog", slowProvInterrupted === 0, `slowProvInterrupted=${slowProvInterrupted}`);
+        await fbSlowProv.dispose();
         await fbBg.dispose();
     }
     console.log("\ndynamic reasoning_content backfill (beam-contributor):");
